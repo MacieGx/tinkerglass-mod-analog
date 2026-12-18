@@ -49,8 +49,11 @@
 
 
 /* Ahead of the goggles' other programs, which keep all four cores busy: with normal priority half of a
- * field's time went by waiting for a core. Below the radio's thread (radio.c); together the threads
- * need less than two cores. */
+ * field's time went by waiting for a core. Above DJI's real-time threads too (dji_sys receives the radio's
+ * messages at 19, four times a second: each took the decoder's or the scaler's core), under the kernel's interrupt
+ * threads (50). Below the radio's thread (RADIO_PRIO); together the threads need less than two cores. */
+#define PRIO_PACER 37
+#define PRIO_WORK  36                   /* cleaner, decoder, scaler: none takes another's core */
 static void first_in_line(int prio) {
     const struct sched_param sp = { .sched_priority = prio };
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) setpriority(PRIO_PROCESS, 0, -10);
@@ -120,7 +123,8 @@ static void pace_now(void) {
 
 static void *pacer(void *arg) {
     (void)arg;
-    first_in_line(7);
+    first_in_line(PRIO_PACER);
+    double before = 0;
     for (;;) {
         pthread_mutex_lock(&G.mu);
         const int on = G.on, quit = G.quit, due = G.p.due;
@@ -129,6 +133,8 @@ static void *pacer(void *arg) {
         if (on && due) pace_now();
         if (!on || screen_vsync() < 0) { usleep(20000); continue; }
         const double t = (double)now_us();
+        if (t - before < 1000) usleep(1000);    /* no refresh is that short: should the wait ever not wait, the core stays free */
+        before = t;
         pthread_mutex_lock(&G.mu);
         pace_vsync(&G.p, t);
         const double clock = pace_clock(&G.p);
@@ -212,7 +218,7 @@ static void *scaler(void *arg) {
     (void)arg;
     static scaler_t s;
     static calm_t calm;
-    first_in_line(4);
+    first_in_line(PRIO_WORK);
     for (;;) {
         pthread_mutex_lock(&P.mu);
         while (P.taken == P.begun && !P.quit) pthread_cond_wait(&P.cv, &P.mu);
@@ -773,7 +779,7 @@ static uint32_t heard(const radio_frame_t *r) {
 static void *cleaner(void *arg) {
     (void)arg;
     static radio_frame_t rec;
-    first_in_line(6);
+    first_in_line(PRIO_WORK);
     int end = 0;
     while (!end && !__atomic_load_n(&C.end, __ATOMIC_RELAXED)) {
         radio_frame_t *r = g_file ? (replay(g_file, &rec) == 0 ? &rec : NULL) : radio_next(500);
@@ -1045,7 +1051,7 @@ int main(int argc, char **argv) {
     const uint64_t start = now_us();
     uint64_t last = start;
     field_begin();
-    first_in_line(5);
+    first_in_line(PRIO_WORK);
     if (pthread_create(&cl, NULL, cleaner, NULL) != 0) goto out;
     cleaning = 1;
     rc = 0;

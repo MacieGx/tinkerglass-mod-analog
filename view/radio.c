@@ -505,7 +505,7 @@ static int stream(void) {
 
 static void *reader(void *arg) {
     (void)arg;
-    struct sched_param sp = { .sched_priority = 10 };
+    struct sched_param sp = { .sched_priority = RADIO_PRIO };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     for (int tries = 0;; tries++) {
         const uint32_t before = R.st.frames;        /* only this thread writes it */
