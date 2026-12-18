@@ -1416,23 +1416,29 @@ COLD static void pk_gap_watch(uint32_t wr, uint32_t now)
     g_pk_gw.acc = 0;
 }
 
+/* From ring offset a on to b */
+static inline uint32_t pk_ahead(uint32_t a, uint32_t b)
+{
+    const int32_t d = (int32_t)(b - a);
+    return (uint32_t)(d < 0 ? d + (int32_t)PK_RING_LEN : d);
+}
+
 /* Waits until `need` ring bytes from `off` are written, and gives how many may go into the frame: fewer when a receiver
- * pause begins first (the frame ends where it began) or the writer stops for 1 ms */
+ * pause lies in them, over or not (the frame ends where it began), or the writer stops for 1 ms */
 COLD static uint32_t pk_await(uint32_t base, uint32_t off, uint32_t need, uint32_t cpt)
 {
     const uint32_t t0 = REG32(DWT_CYCCNT);
     for (;;) {
         const uint32_t wr = REG32(base + 0x5cu), now = REG32(DWT_CYCCNT);
-        if (wr < PK_RING_BASE || wr >= PK_RING_BASE + PK_RING_LEN) return 0u;
+        if (wr - PK_RING_BASE >= PK_RING_LEN) return 0u;
         /* it counts a standing pointer only over gaps longer than cpt / 16 */
         if (now - g_pk_gw.t >= cpt / 8u) pk_gap_watch(wr - PK_RING_BASE, now);
-        const uint32_t w = (wr - PK_RING_BASE) & ~15u, avail = w >= off ? w - off : PK_RING_LEN - off + w;
+        const uint32_t avail = pk_ahead(off, (wr - PK_RING_BASE) & ~15u);
+        /* (pend_pos is the same place, but for a pause handed over from the chunk before: that one is passed on before any frame) */
+        const uint32_t d = pk_ahead(off, g_pk_gw.pos);
+        if ((g_pk_gw.open | g_pk_gw.pend_ms) && d < need && d <= avail) return d;
         if (avail >= need) return need;
-        if (g_pk_gw.open) {
-            const uint32_t d = g_pk_gw.pos >= off ? g_pk_gw.pos - off : g_pk_gw.pos + PK_RING_LEN - off;
-            return d < avail ? d : avail;
-        }
-        if (now - t0 > cpt) return avail;
+        if (g_pk_gw.open || now - t0 > cpt) return avail;
         const uint32_t left = (((need - avail) >> 6) * g_pk_gw.c4k) >> 6;
         pk_spin(now, left < cpt / 8u ? left + 64u : cpt / 8u);
     }
@@ -1443,7 +1449,7 @@ static uint32_t g_lat_base, g_lat[4];  /* sum, most, least, count: core cycles *
 COLD static void pk_lat(uint32_t e)
 {
     const uint32_t wr = REG32(g_lat_base + 0x5cu);     /* a stalled ring gives one wrong value: the goggles see a stall anyway */
-    const uint32_t w = wr - PK_RING_BASE, c = (((w >= e ? w - e : w + PK_RING_LEN - e) >> 6) * g_pk_gw.c4k) >> 6;
+    const uint32_t c = ((pk_ahead(e, wr - PK_RING_BASE) >> 6) * g_pk_gw.c4k) >> 6;
     g_lat[0] += c; g_lat[3]++;
     if (c < g_lat[2]) g_lat[2] = c;     /* (the most is not kept: max_backlog shows the tail) */
 }
