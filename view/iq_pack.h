@@ -120,7 +120,8 @@ struct iqp_stats {
     uint32_t samples;
     uint32_t lost;              /* samples skipped because the ring overran the reader */
     uint32_t ticks;             /* RTOS ticks from start to end */
-    uint32_t pack_cycles_lo;    /* core cycles spent in the packer (0 if the cycle counter is stuck) */
+    uint32_t pack_cycles_lo;    /* core cycles spent in the packer (0 if the cycle counter is stuck); for the CP stream
+                                   with its wait for a frame's second half, so no measure of the load there */
     uint32_t pack_cycles_hi;
     uint32_t cycles_per_tick;   /* core cycles in one RTOS tick */
     uint32_t ccr;               /* SCB CCR: bit 16 = D-cache enabled */
