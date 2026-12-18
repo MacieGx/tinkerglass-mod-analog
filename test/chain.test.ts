@@ -23,7 +23,7 @@ const RUNS: [string, string[]][] = STREAMS.flatMap((s): [string, string[]][] => 
   [s, []],
   [s, ["-z"]],
   ...(s.endsWith("clicks") ? [[s, ["-k", "1", "-z"]], [s, ["-k", "0"]]] as [string, string[]][] : []),
-  ...(s.endsWith("strong") || s.endsWith("weak") ? [[s, ["-L", "0", "-z"]], [s, ["-p", "2"]], [s, ["-p", "2", "-z"]], [s, ["-p", "2", "-L", "0"]]] as [string, string[]][] : []),
+  ...(s.endsWith("strong") || s.endsWith("weak") ? [[s, ["-L", "0", "-z"]], [s, ["-p", "1"]], [s, ["-p", "1", "-L", "0"]], [s, ["-p", "2"]], [s, ["-p", "2", "-z"]], [s, ["-p", "2", "-L", "0"]]] as [string, string[]][] : []),
 ]);
 
 function run(bin: string[], stream: string, opts: string[]): string {
@@ -33,7 +33,8 @@ function run(bin: string[], stream: string, opts: string[]): string {
 }
 
 before(() => {
-  execFileSync("cc", ["-O2", ...FLAGS, "-o", join(BIN, "chain_test"), ...SRC, "-lm"], { stdio: "inherit" });
+  // plain C also where the host is an aarch64 machine itself
+  execFileSync("cc", ["-O2", ...FLAGS, "-DCVBS_NO_NEON", "-o", join(BIN, "chain_test"), ...SRC, "-lm"], { stdio: "inherit" });
   mkdirSync(IN);
   execFileSync(join(BIN, "chain_test"), ["gen", IN], { stdio: "inherit" });
 });

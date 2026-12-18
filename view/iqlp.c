@@ -32,7 +32,7 @@ static inline uint8_t phase_of(int32_t yi, int32_t yq, const uint8_t *lut)
     return (uint8_t)(lut[((uint32_t)(fi >> sh) & 127u) << 6 | ((uint32_t)(fq >> sh) & 63u)] ^ ((uint32_t)sg & 128u));
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
 #include <arm_neon.h>
 static inline int16x8_t fir8(const int16_t *x)
 {
@@ -84,7 +84,7 @@ void iqlp_phase_part(iqlp_t *s, int from, int to, const uint8_t *lut, uint8_t *p
     /* output k: sample k - 3, which is at [k + 5], from [k + 2 .. k + 8] */
     const int16_t *xi = s->i + 5, *xq = s->q + 5;
     int k = from;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
     for (; k + 16 <= to; k += 16) phase16(fir8(xi + k), fir8(xq + k), fir8(xi + k + 8), fir8(xq + k + 8), lut, ph + k);
 #endif
     for (; k < to; k++) ph[k] = phase_of(fir(xi + k), fir(xq + k), lut);
@@ -107,7 +107,7 @@ void iqlp_load8(iqlp_t *s, const int8_t *iq, int n, int up)
 {
     int16_t *i = iqlp_i(s), *q = iqlp_q(s);
     int k = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
     const int16x8_t by = vdupq_n_s16((int16_t)(7 - up));
     for (; k + 16 <= n; k += 16) {
         const int8x16x2_t v = vld2q_s8(iq + 2 * k);
@@ -122,7 +122,7 @@ void iqlp_bare_part(const iqlp_t *s, int from, int to, const uint8_t *lut, uint8
 {
     const int16_t *i = s->i + 8, *q = s->q + 8;
     int k = from;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
     for (; k + 16 <= to; k += 16) phase16(vld1q_s16(i + k), vld1q_s16(q + k), vld1q_s16(i + k + 8), vld1q_s16(q + k + 8), lut, ph + k);
 #endif
     for (; k < to; k++) ph[k] = phase_of(i[k], q[k], lut);

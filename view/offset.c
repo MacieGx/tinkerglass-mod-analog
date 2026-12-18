@@ -2,7 +2,7 @@
 #include "offset.h"
 #include <math.h>
 #include <string.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -129,7 +129,7 @@ void offset_map(const uint8_t *raw, uint8_t *ph, int n, int ant) {
     if (g_cos[0] == 0.0f) for (int a = 0; a < 4; a++) offset_forget(a);
     const uint8_t *map = A[ant].map;
     int k = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
     /* the map in 16 registers, four TBL/TBX of 64 bytes each: 1 cycle a sample against 4.5 for byte loads (llvm-mca, cortex-a55) */
     const uint8x16x4_t t0 = vld1q_u8_x4(map), t1 = vld1q_u8_x4(map + 64), t2 = vld1q_u8_x4(map + 128), t3 = vld1q_u8_x4(map + 192);
     const uint8x16_t c64 = vdupq_n_u8(64);

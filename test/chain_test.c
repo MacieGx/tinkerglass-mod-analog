@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /* The cleaner and the decoder as view.c chains them for four antennas combined on CP (IQP_FMT_IQ8_MRC4): channel filter
- * and phase, offset, antenna join, noise steps (of whole frames here), then the decoder in pieces, the fields as field_grow copies them.
+ * and phase, offset, antenna join, then noise steps and the decoder in pieces, the fields as field_grow copies them.
  *   chain_test gen <dir>                 synthetic streams (NTSC and PAL, colour, clean, noisy, weak, with an offset)
  *   chain_test run <file> [-k click] [-z] [-L 0] [-p 1|2]   one line: hashes of the phase bytes and of the fields
- *     -p: the cleaner hands a frame on in pieces, as view.c does: 1 with the offset measured first (the same bytes as
- *     without -p), 2 with it measured after the frame once it is known (view.c's order)
- * The same program built as plain C and for aarch64 (NEON) must print the same lines (chain.test.ts). */
+ *     -p: the cleaner hands a frame on in pieces: 1 the phase in parts of any size, then the offset measured, then the
+ *     pieces (the same bytes as without -p), 2 with it measured after the frame once it is known (view.c's order)
+ * The same program built as plain C (-DCVBS_NO_NEON) and for aarch64 (NEON) must print the same lines (chain.test.ts). */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -160,6 +160,7 @@ static int run(const char *path, int despike, int odd, int lowpass, int pieces) 
     for (long at = 0, j = 0; at < total; j++) {
         int n = odd ? sizes[j % (sizeof sizes / sizeof *sizes)] : FRAME;
         if (n > total - at) n = (int)(total - at);
+        for (int k = 1; k < n; k++) if (up[at + k] != up[at]) n = k;       /* a frame has one `up` */
         const uint8_t *p = s + at;
         if (iq && pieces) {
             iqlp_load8(&lp, (const int8_t *)(s + 2 * at), n, up[at]);
@@ -167,7 +168,12 @@ static int run(const char *path, int despike, int odd, int lowpass, int pieces) 
             float d[2];
             for (int done = 0, to; done < n; done = to) {
                 to = first ? n : piece_end(done, n);
-                if (lowpass) iqlp_phase_part(&lp, done, to, lut, raw); else iqlp_bare_part(&lp, done, to, lut, raw);
+                static const int parts[] = { 2048, 8, 37, 1000, 1, 16 };
+                for (int a = done, b, i = 0; a < to; a = b) {
+                    b = pieces == 1 && to - a > parts[i % 6] ? a + parts[i % 6] : to;
+                    i++;
+                    if (lowpass) iqlp_phase_part(&lp, a, b, lut, raw); else iqlp_bare_part(&lp, a, b, lut, raw);
+                }
                 if (first) offset_measure(raw, n, 0, 1, d);
                 for (int a = done, b; a < to; a = b) {          /* with the offset known, a piece at a time all the same */
                     b = piece_end(a, to);
@@ -187,9 +193,9 @@ static int run(const char *path, int despike, int odd, int lowpass, int pieces) 
             p = ph;
         }
         fnv(&h_ph, p, (size_t)n);
-        V.jumps += noise_steps(p, n); V.steps += (unsigned)n;
         for (unsigned left = (unsigned)n, k; left; left -= k, p += k) {
             k = left < PIECE ? left : PIECE;
+            V.jumps += noise_steps(p, (int)k); V.steps += k;
             if (fm_cvbs_process_phase8(&D, p, k) > 0) { field_end(); field_begin(); }
             else field_grow(D.cur_line - (D.out_h == 288 ? 23 : 20));
         }

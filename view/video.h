@@ -4,7 +4,7 @@
 #ifndef ANALOG_VIDEO_H
 #define ANALOG_VIDEO_H
 #include <stdint.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -21,7 +21,7 @@ static inline unsigned noise_steps(const uint8_t *ph, int n)
 {
     unsigned k = 0;
     int i = 1;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CVBS_NO_NEON)
     /* the same over whole blocks: 1.1 cycles a sample against 4.5 (llvm-mca, cortex-a55) */
     for (; i + NOISE_BLOCK <= n; i += NOISE_BLOCK) {
         uint8x16_t d[NOISE_BLOCK / 16];
