@@ -31,9 +31,10 @@
 #define PACE_V_MIN   1112               /* what is tried; the panel's own 100 Hz have 1112 */
 #define PACE_V_MAX   1320
 
-#define PACE_AHEAD   1000.0             /* aim: the latest rows are written this long before they are shown. Measured: a field's latest
-                                         * rows come 0.5 ms later than the aim is counted from in 0.6 % of the fields, 0.75 ms in 0.1 %,
-                                         * 1 ms in 0.015 %; with a clock that follows, that is how many have rows shown a refresh late */
+#define PACE_AHEAD   750.0              /* aim: the latest rows are written this long before they are shown. Measured: a field's latest
+                                         * rows come 0.5 ms later than the aim is counted from in 0.4 % of the fields, 0.75 ms in 0.06 %
+                                         * (2026-12-18, v0.5.0); with a clock that follows, that is how many have rows shown a refresh
+                                         * late. A median row waits about 0.8 ms longer than the latest. Seen blind at 0.75: nothing */
 #define PACE_LATE    150.0              /* closer than this, or further than that: set it again */
 #define PACE_FAR     6000.0
 #define PACE_NEAR    2500.0             /* instead of that when a new picture begins: then a blink costs least */
