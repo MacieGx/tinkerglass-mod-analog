@@ -28,7 +28,8 @@ static inline uint8_t phase_of(int32_t yi, int32_t yq, const uint8_t *lut)
     const uint32_t big = (uint32_t)(fi < 0 ? -fi : fi) | (uint32_t)fq;
     uint32_t sh = 0;
     if (big > 63u) sh = 32u - (uint32_t)__builtin_clz(big) - 6u;
-    return (uint8_t)iqp_phase_byte(((uint32_t)yi & 0xffffu) | ((uint32_t)yq << 16), sh, lut);
+    /* not iqp_phase_byte: at -32768 the shift is 10, and I's sign would come from the half word above it */
+    return (uint8_t)(lut[((uint32_t)(fi >> sh) & 127u) << 6 | ((uint32_t)(fq >> sh) & 63u)] ^ ((uint32_t)sg & 128u));
 }
 
 #if defined(__aarch64__)
