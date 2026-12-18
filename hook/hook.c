@@ -910,6 +910,33 @@ COLD static int cp_is_ready(void)
     return 1;
 }
 
+/* The task's sleeps last until the next tick. One taken while CP still has work past that tick costs the stream nothing;
+ * one taken when a frame is due makes it up to a tick late, and the goggles keep that much margin for it (probe, 2026-12-18). */
+static uint32_t g_pk_tick, g_pk_tickn;  /* core cycles just after a tick, and that tick's number */
+static uint32_t g_pk_nap;       /* core cycles at the task's last sleep */
+static uint32_t g_cp_cpt;       /* core cycles in a tick, once known */
+static uint32_t g_cp_t0, g_cp_ns;       /* the running job: when it was started, its samples (0: not a stream job) */
+static uint32_t g_cp_cps16;     /* core cycles a combined sample, x16: the lower edge of jobs waited for awake; 0: not known */
+static uint32_t g_cp_half;      /* samples in half a frame: shorter jobs (the ring's end) say little about the rate */
+
+#define HB_HOLD 2400u   /* samples a look holds the core at most: 2331 measured (HB_LASTS) */
+
+COLD static void pk_nap(void)
+{
+    VTASK_DELAY(1);
+    g_pk_tick = g_pk_nap = REG32(DWT_CYCCNT);
+    g_pk_tickn = XTASK_GET_TICK();
+}
+
+/* Cycles until the next tick, or 0 when it may have come already: g_pk_tick is taken after the wake, so a tick predicted
+ * closer than the wake's own delay can be past, and a sleep then lasts a whole tick */
+COLD static uint32_t pk_tick_left(uint32_t now, uint32_t cpt)
+{
+    const uint32_t since = now - g_pk_tick;
+    if (!cpt || XTASK_GET_TICK() - g_pk_tickn != since / cpt) return 0u;
+    return cpt - since % cpt;
+}
+
 COLD static uint32_t cp_start_job(uint32_t op, uint32_t flg, uint32_t src, uint32_t dst, uint32_t ns, uint32_t dc, uint32_t active)
 {
     cp_ctrl_t *const cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
@@ -926,6 +953,8 @@ COLD static uint32_t cp_start_job(uint32_t op, uint32_t flg, uint32_t src, uint3
     cp->magic       = CP_CTRL_MAGIC;
     __asm__ volatile("dsb sy" ::: "memory");
     cp->req_seq     = seq;
+    g_cp_t0 = REG32(DWT_CYCCNT);
+    g_cp_ns = op == CP_OP_MRC4_IQ8 ? ns : 0u;
     return seq;
 }
 
@@ -1016,11 +1045,36 @@ COLD static uint32_t cp_wait_job(uint32_t seq)
 {
     cp_ctrl_t *const cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     const uint32_t t0 = XTASK_GET_TICK();
+    const uint32_t est = g_cp_ns && g_cp_cps16 ? (g_cp_ns * g_cp_cps16) >> 4 : 0u;
+    const uint32_t look = HB_HOLD / 16u * g_hb.cps16, wake = g_cp_cpt / 20u;
+    uint32_t napped = 0u, waited = 0u;
     while (cp->done_seq != seq) {
-        hb_tick();
+        waited = 1u;
+        const uint32_t now = REG32(DWT_CYCCNT), in = now - g_cp_t0;
+        /* a look holds the core up to HB_HOLD: only while the job has that long left, so that the frame is not held up */
+        if (!est || in + look < est) hb_tick();
+        if (est && !napped && in < est && !(g_hb.armed && (int32_t)(g_hb.due - now) < (int32_t)(est - in))) {
+            const uint32_t tick = pk_tick_left(now, g_cp_cpt);
+            if (tick && tick + wake < est - in) {
+                pk_nap();
+                napped = 1u;
+                /* woken after the job had ended: the estimate was too long, measure the next job awake */
+                if (cp->done_seq == seq) g_cp_cps16 = 0u;
+                continue;
+            }
+        }
         const uint32_t dt = XTASK_GET_TICK() - t0;
         if (dt > 40u) { g_cp_pending_seq = seq; return 0u; }
-        if (dt >= 10u) VTASK_DELAY(1);
+        if (dt >= 10u) { pk_nap(); napped = 1u; }
+    }
+    if (g_cp_ns >= g_cp_half && g_cp_half && waited && !napped) {
+        /* the lower edge: CP's own tasks only ever make a job longer, and a sleep past its end is what costs. Only jobs seen
+         * running: one already done when the wait began (a USB send or stall in between) says nothing about CP. */
+        const uint32_t took = REG32(DWT_CYCCNT) - g_cp_t0;
+        if (took < 0x00800000u) {
+            const uint32_t c16 = (took << 4) / g_cp_ns;
+            g_cp_cps16 = !g_cp_cps16 || c16 < g_cp_cps16 ? c16 : g_cp_cps16 + ((c16 - g_cp_cps16 + 63u) >> 6);
+        }
     }
     __asm__ volatile("dmb sy" ::: "memory");
     return 1u;
@@ -1339,7 +1393,6 @@ static void pk_gap_watch(uint32_t wr, uint32_t now)
 }
 
 #define PK_LATE  5u              /* a frame may be this part of a ms late for the sake of the other tasks */
-static uint32_t g_pk_tick;      /* core cycles at a tick */
 #define PK_SPINS 4u             /* short waits for one frame, then a tick: the writer may have stopped */
 
 COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint32_t n,
@@ -1370,7 +1423,10 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
         for (int i = 0; i < 4; i++) c += pk_cycles_per_tick();
         g_pk_gw.cpt = c / 4u;
     }
+    g_cp_cpt = g_pk_gw.cpt;
+    g_cp_half = n / 2u;
     if (!resumed) {
+        g_cp_cps16 = 0u;       /* another rate, or a CP woken from its idle wait: measured anew */
         const uint32_t bw = (flags >> 8) & 15u;
         /* two antennas of the same path mode come as [a b] in the bytes of one, at bw=4 and bw=5 (measured 2026-12-09) */
         g_pk_ant.comb = fmt == IQP_FMT_PH8X2 && ((bw == 4u && stride == 2u) || (bw == 5u && stride == 4u));
@@ -1417,6 +1473,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
     st.ccr = REG32(SCB_CCR);
 
     uint32_t rd = g_pk_rd, shift = g_pk_shift, shiftb = g_pk_shift_b, lost = 0u, gap = 0u, stalls = 0u, spins = 0u, other = 0u, busy = 0u;
+    uint32_t nap0 = g_pk_nap;
     uint64_t cycles = 0u, usb_cycles = 0u;
     uint8_t *cp_prev = (uint8_t *)0;
     uint32_t cp_slot = 0u;
@@ -1456,7 +1513,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
         if (g_pk_ant.on && avail + 2u * g_pk_sub <= PK_RING_LEN) pk_antenna_watch(wr - PK_RING_BASE, g_pk_sub, PK_RING_LEN);
         if (g_pk_gw.open || g_pk_gw.pend_ms) g_hb.armed = 0u;       /* a pause: the look would come at the wrong place */
         else if (cp_on && !g_hb.armed) hb_arm(base, g_hb.pos + avail / (4u * stride), now, g_pk_gw.cpt);
-        hb_tick();
+        /* the look is taken in cp_wait_job, early in a job: taken here it held up the frame that ends the picture (probe and
+         * model, 2026-12-18) */
         /* A receiver pause lies ahead: the frame that reaches it ends there, and the next
          * one says how many samples the pause swallowed. While the pause is still being
          * measured, nothing past it is read. */
@@ -1485,7 +1543,9 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
         }
         /* The next frame is not all there yet, or the task is about to sleep: the finished one goes now instead of when the
          * next one starts (0.17 ms sooner, measured). When the ring is behind, sending and combining still overlap. */
-        if (cp_prev && (busy > 16u || hold || avail < take * 4u * stride)) {
+        if (g_pk_nap != nap0) { nap0 = g_pk_nap; busy = 0u; }      /* slept while CP worked */
+        const uint32_t tired = cp_on ? now - g_pk_nap > 8u * g_pk_gw.cpt || busy > 32u : busy > 16u;
+        if (cp_prev && (tired || hold || avail < take * 4u * stride)) {
             const uint32_t u0 = REG32(DWT_CYCCNT);
             const int sent = usb_send_all(dev, cp_prev, frame_bytes);
             usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
@@ -1496,10 +1556,9 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
         /* When the ring never runs dry (at bw=5 when the packer is behind) the task would never sleep, and about 5.4 s
          * later the radio resets and leaves USB (measured 6 of 6 times 2026-12-08; with a sleep every 16 frames, none in
          * 45 s). */
-        if (busy > 16u) {
+        if (tired) {
             busy = 0u;
-            VTASK_DELAY(1);
-            g_pk_tick = REG32(DWT_CYCCNT);
+            pk_nap();
             continue;
         }
         if (hold || avail < take * 4u * stride) {
@@ -1508,11 +1567,18 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
              * always: without any delay the radio restarts after 5 s (measured), its other tasks need the core too. */
             const uint32_t left = (((take * 4u * stride - (hold ? 0u : avail)) >> 6) * g_pk_gw.c4k) >> 6;
             const uint32_t tick = g_pk_gw.cpt - (now - g_pk_tick) % g_pk_gw.cpt;       /* cycles until the next one */
-            if (hold || spins >= PK_SPINS || left > g_pk_gw.cpt * 3u / 8u || (tick >= left && tick - left < g_pk_gw.cpt / PK_LATE)) {
+            /* With CP the task sleeps while CP works (cp_wait_job); here only when the tick surely comes before the frame */
+            const uint32_t free = cp_on ? pk_tick_left(now, g_pk_gw.cpt) : 0u;
+            const uint32_t nap = cp_on ? free && free + g_pk_gw.cpt / 20u <= left
+                                       : left > g_pk_gw.cpt * 3u / 8u || (tick >= left && tick - left < g_pk_gw.cpt / PK_LATE);
+            if (cp_on && g_hb.armed && left > HB_HOLD / 16u * g_hb.cps16) {
+                hb_tick();                      /* room for a look before the frame; after one, all of this is stale */
+                if (!g_hb.armed) continue;
+            }
+            if (hold || spins >= PK_SPINS || nap) {
                 spins = 0u;
                 busy = 0u;
-                VTASK_DELAY(1);
-                g_pk_tick = REG32(DWT_CYCCNT);
+                pk_nap();
                 if (++stalls > 500u) { ok = 0; break; }
             } else {
                 spins++;
