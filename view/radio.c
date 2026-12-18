@@ -216,7 +216,7 @@ int radio_open(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;         /* for all streams of the program */
     if (pthread_once(&once, cond_init) != 0 || attach(0) < 0) return -1;
     R.buf = malloc((size_t)URBS * RADIO_FRAME_MAX);
-    R.urb = RADIO_FRAME;
+    R.urb = RADIO_FRAME + 1024u;
     R.ring = malloc(RING * sizeof *R.ring);
     R.gain_ok = gain_known();
     if (!R.gain_ok) fprintf(stderr, "radio: unknown firmware, the gain stays automatic\n");
@@ -536,7 +536,9 @@ int radio_start(int antennas, uint32_t flags) {
     const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
-    R.urb = four ? RADIO_FRAME_MAX : raw || cp ? RADIO_FRAME_2 : RADIO_FRAME;
+    /* one packet more than a frame: the zero-length packet the radio ends every frame with then completes the frame's own
+     * transfer, not an empty one of its own (measured: half of all reaps were empty) */
+    R.urb = four ? RADIO_FRAME_MAX : (raw || cp ? RADIO_FRAME_2 : RADIO_FRAME) + 1024u;
     R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { CHUNK, (uint32_t)antennas,
         four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : cp ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
         raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u : RADIO_FRAME - hdr, flags | IQP_F_KEEP } };
