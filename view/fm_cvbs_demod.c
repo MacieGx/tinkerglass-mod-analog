@@ -2192,11 +2192,17 @@ static int sync_event(fm_cvbs_demod_t *d, int32_t vs, int32_t prev_vs, int32_t t
     return field_done;
 }
 
+/* The slicer threshold is the locked constant below */
+static inline int sync_thr_fixed(const fm_cvbs_demod_t *d)
+{
+    return d->hsync_locked && d->sy_thr_valid && (!d->flywheel || d->missed_hsync < 10);
+}
+
 /* Slicer threshold, Q13: 14.5% of the way up from the sync tip; once locked, the measured
  * sync/blanking midpoint (independent of scene brightness) */
 static inline int32_t sync_threshold(const fm_cvbs_demod_t *d)
 {
-    if (d->hsync_locked && d->sy_thr_valid && (!d->flywheel || d->missed_hsync < 10)) return d->sy_thr_lock;
+    if (sync_thr_fixed(d)) return d->sy_thr_lock;
     int32_t span = d->sy_white - d->sy_sync;
     if (span < d->sy_min_span) span = d->sy_min_span;
     return (d->sy_sync + (int32_t)((int64_t)span * 9503 >> 16)) >> 8;
@@ -2213,6 +2219,21 @@ static inline void sync_release(fm_cvbs_demod_t *d, int32_t sum, int cnt)
     if (ew < 0) d->sy_white += (int32_t)(ew * d->sy_rel_w >> 20);
 }
 
+/* Envelope attack of one sample */
+static inline void sync_attack(const fm_cvbs_demod_t *d, int32_t vs, int32_t *sync, int32_t *white)
+{
+    int32_t ds = vs * 256 - *sync;
+    if (ds < 0) {
+        if (ds < -d->sy_clamp) ds = -d->sy_clamp;
+        *sync += (int32_t)((int64_t)ds * d->sy_att_s >> 16);
+    }
+    int32_t dw = vs * 256 - *white;
+    if (dw > 0) {
+        if (dw > d->sy_clamp) dw = d->sy_clamp;
+        *white += (int32_t)((int64_t)dw * d->sy_att_w >> 16);
+    }
+}
+
 /* One sample of the sync separator outside the idle case. Levels carry 8 fractional bits. */
 static inline int sync_sample(fm_cvbs_demod_t *d, int32_t vs, int32_t prev_vs, int pos)
 {
@@ -2227,17 +2248,7 @@ static inline int sync_sample(fm_cvbs_demod_t *d, int32_t vs, int32_t prev_vs, i
         d->sy_init++;
         return 0;
     }
-    /* Envelope attack */
-    int32_t ds = vs * 256 - d->sy_sync;
-    if (ds < 0) {
-        if (ds < -d->sy_clamp) ds = -d->sy_clamp;
-        d->sy_sync += (int32_t)((int64_t)ds * d->sy_att_s >> 16);
-    }
-    int32_t dw = vs * 256 - d->sy_white;
-    if (dw > 0) {
-        if (dw > d->sy_clamp) dw = d->sy_clamp;
-        d->sy_white += (int32_t)((int64_t)dw * d->sy_att_w >> 16);
-    }
+    sync_attack(d, vs, &d->sy_sync, &d->sy_white);
     const int32_t thr = sync_threshold(d);
     if (vs < thr || d->sy_int != 0 || pos >= d->fly_at) return sync_event(d, vs, prev_vs, thr, pos);
     return 0;
@@ -2291,6 +2302,23 @@ static int process_block(fm_cvbs_demod_t *d, int n)
         }
         const int ge = (k + 8 <= nd) ? k + 8 : nd;
         int32_t sum = 0;
+        /* Locked, the slicer's level is a constant: a group above it (picture brighter than the white envelope, which
+         * stops the idle runs) only moves the envelopes, sample by sample as sync_sample would, without its tests */
+        if (d->sy_init >= 32 && d->sy_int == 0 && sync_thr_fixed(d) && base + (ge - 1) * dec < d->fly_at) {
+            const int32_t thr = d->sy_thr_lock;
+            int above = 1;
+            for (int j = k; j < ge; j++) above &= vs[j] >= thr;
+            if (above) {
+                int32_t ss = d->sy_sync, sw = d->sy_white;
+                for (int j = k; j < ge; j++) { sync_attack(d, vs[j], &ss, &sw); sum += vs[j]; }
+                d->sy_sync = ss;
+                d->sy_white = sw;
+                prev_vs = vs[ge - 1];
+                sync_release(d, sum, ge - k);
+                k = ge;
+                continue;
+            }
+        }
         for (int j = k; j < ge; j++) {
             fields += sync_sample(d, vs[j], prev_vs, base + j * dec);
             prev_vs = vs[j];
