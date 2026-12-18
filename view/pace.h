@@ -53,7 +53,7 @@
 #define PACE_TRIM    ((double)TG_CLOCK_MOST_PPM)        /* ppm: how far the clock may be moved to follow */
 #define PACE_FIT     20.0               /* ppm: a timing may be this far from the camera, the clock does the rest. Within that there
                                          * is always one whose rows take the camera's time to 0.1 ms over the picture */
-#define PACE_PULL    0.1                /* ppm for a us off the aim: back in 10 s */
+#define PACE_PULL    0.3                /* ppm for a us off the aim: back in 3.3 s, a start 0.7 ms late settles in ~13 s (simulated) */
 #define PACE_LEARN   0.0025             /* the same a second, kept: what the camera's rate and the skew were measured wrong by */
 #define PACE_CLOSE   100.0              /* us from the aim: no more than that is learnt from */
 #define PACE_STEP    1.0                /* ppm a refresh: the clock is not moved faster */
