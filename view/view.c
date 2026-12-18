@@ -3,7 +3,7 @@
  * analog_view: analog video from the goggles' own radio on the panels.
  *
  *   radio thread    samples from USB into a ring                             radio.c
- *   cleaning thread the receiver's DC offset, frame by frame                 offset.c
+ *   cleaning thread the receiver's DC offset, a piece of a frame at a time   offset.c
  *   main thread     FM and video decoding, line by line                      fm_cvbs_demod.c
  *   scaler thread   each line into the panel-sized picture as it comes in,   picture.c
  *                   right into the one that is on the panel
@@ -426,13 +426,18 @@ static unsigned g_pairs[2];             /* two-antenna frames with one antenna, 
 static double g_antp[4];                /* all four combined: each antenna's power, summed over frames */
 static float g_antnow[4];               /* the same, smoothed (70 ms), for the HUD; atomic */
 #define BLOCKS 128u
-typedef struct { uint64_t t_us; double ideal; uint32_t lost, epoch, pos, run; int n, ant, gain, led; uint8_t ph[OFFSET_BLOCK]; } block_t;
+#define PIECE 2048u                     /* samples: the scaler gets new lines this often, 2 at a time */
+typedef struct {
+    uint64_t t_us; double ideal; uint32_t lost, epoch, pos, run; int n, ant, gain, led;
+    unsigned ready;                     /* samples of ph the decoder may take: written under C.mu */
+    uint8_t ph[OFFSET_BLOCK];
+} block_t;
 static struct {
     pthread_mutex_t mu; pthread_cond_t cv;
     block_t b[BLOCKS];
     unsigned wr, rd;
     int end;                    /* 1: no more input, 2: it broke */
-    uint64_t busy; double sum; unsigned count;          /* of offset_remove */
+    uint64_t busy; double sum; unsigned count;          /* of the offset's part */
     unsigned ant[4], changes;                           /* blocks from each antenna; changes between them */
 } C = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
@@ -451,28 +456,69 @@ static void offset_doubt(void) {
 /* From the first block at a new gain on (radio_frame_t.gain_epoch) the offsets are learnt again. Only the cleaner uses it. */
 static uint32_t g_epoch;
 
-static void block_done(block_t *b, uint64_t t_us) {
+/* A block goes to the decoder a piece at a time, while the rest of it is cleaned: the lines at a frame's beginning have
+ * waited longest for it on the air, and the rows that are latest at the panel are theirs (measured 2026-12-18: in four
+ * fields of five). So nothing that can be done later stands before a piece: the offset is measured when the block is
+ * with the decoder (it took as long as the rest of the cleaning, in one block of eight). */
+static uint8_t g_raw[OFFSET_BLOCK];     /* the block being cleaned, before offset_map */
+static struct { antenna_join_t join; int sure, change, measured; float d[2]; uint64_t busy; } g_blk;
+
+static void block_begin(block_t *b, uint64_t t_us) {
     /* The radio's own small steps hardly move the offset (0.5 to 3.5 % over 40 dB, 2026-12-12), and learning it again at each
      * of them would leave it unsettled */
     static int at;
     if (b->epoch != g_epoch && (!b->led || abs(b->gain - at) >= 6)) { at = b->gain; offset_regain(); }
     g_epoch = b->epoch;
-    const uint64_t t0 = now_us();
-    float d[2];
-    const int sure = g_file || __atomic_load_n(&g_good, __ATOMIC_RELAXED) >= SURE_AFTER;
-    static antenna_join_t join;
-    const int change = b->ant != join.ant;
-    offset_remove(b->ph, b->n, b->ant, sure, d);
-    offset_doubt();
-    antenna_join(&join, b->ph, b->n, b->ant, !b->lost);
-    const float a = sqrtf(d[0] * d[0] + d[1] * d[1]);
     b->t_us = t_us;
+    __atomic_store_n(&b->ready, 0u, __ATOMIC_RELEASE);
+    g_blk.sure = g_file || __atomic_load_n(&g_good, __ATOMIC_RELAXED) >= SURE_AFTER;
+    g_blk.change = b->ant != g_blk.join.ant;
+    g_blk.measured = 0;
+    g_blk.busy = 0;
+}
+
+/* All of g_raw is there */
+static void block_measure(const block_t *b) {
+    const uint64_t t0 = now_us();
+    offset_measure(g_raw, b->n, b->ant, g_blk.sure, g_blk.d);
+    g_blk.measured = 1;
+    g_blk.busy += now_us() - t0;
+}
+
+/* Samples [from, to) of g_raw are there: to the decoder */
+static void block_part(block_t *b, int from, int to) {
+    const uint64_t t0 = now_us();
+    offset_map(g_raw + from, b->ph + from, to - from, b->ant);
+    antenna_join(&g_blk.join, b->ph + from, to - from, b->ant, !b->lost);
+    g_blk.busy += now_us() - t0;
     pthread_mutex_lock(&C.mu);
-    C.busy += now_us() - t0; C.sum += (double)(a * a); C.count++; C.ant[b->ant]++; C.changes += (unsigned)change;
-    C.wr++;
+    __atomic_store_n(&b->ready, (unsigned)to, __ATOMIC_RELEASE);
+    if (!from) C.wr++;
     pthread_cond_broadcast(&C.cv);
+    pthread_mutex_unlock(&C.mu);
+}
+
+/* Where the next piece ends: the decoder's pieces, and none too short for antenna_join */
+static int piece_end(int from, int n) { return n - from > (int)PIECE + 16 ? from + (int)PIECE : n; }
+
+static void block_end(const block_t *b) {
+    if (!g_blk.measured) block_measure(b);
+    offset_doubt();
+    const float a = sqrtf(g_blk.d[0] * g_blk.d[0] + g_blk.d[1] * g_blk.d[1]);
+    pthread_mutex_lock(&C.mu);
+    C.busy += g_blk.busy; C.sum += (double)(a * a); C.count++; C.ant[b->ant]++; C.changes += (unsigned)g_blk.change;
     while (C.wr - C.rd >= BLOCKS && !C.end) pthread_cond_wait(&C.cv, &C.mu);
     pthread_mutex_unlock(&C.mu);
+}
+
+/* The decoder: until the cleaner has handed on `upto` samples of the block. How long that took */
+static uint64_t block_wait(block_t *b, unsigned upto) {
+    if (__atomic_load_n(&b->ready, __ATOMIC_ACQUIRE) >= upto) return 0;
+    const uint64_t t0 = now_us();
+    pthread_mutex_lock(&C.mu);
+    while (b->ready < upto) pthread_cond_wait(&C.cv, &C.mu);
+    pthread_mutex_unlock(&C.mu);
+    return now_us() - t0;
 }
 
 /* The four antennas' bias in quarters: -0.47 per part from the dump's >> 4, -0.72 at 20 MHz with the hook's averaging
@@ -531,9 +577,11 @@ static void clean(const radio_frame_t *r) {
     b->n = r->u.h.n; b->ant = (int)IQP_FMT_ANT(r->u.h.fmt); b->lost = lost; b->epoch = r->gain_epoch; b->ideal = skew_ideal(&g_skew);
     b->gain = r->gain; b->led = r->led; b->pos = r->pos; b->run = r->run;
     lost = 0;
+    block_begin(b, r->t_us);
+    int done = 0;                       /* samples already handed on */
     if ((r->u.h.fmt & IQP_FMT_MASK) == IQP_FMT_IQ44) {
         if (!iq44[0]) iqp_build_iq44_lut(iq44);
-        for (int i = 0; i < b->n; i++) b->ph[i] = iq44[src[i]];
+        for (int i = 0; i < b->n; i++) g_raw[i] = iq44[src[i]];
     } else if ((r->u.h.fmt & IQP_FMT_MASK) == IQP_FMT_IQ8X4) {
         static mrc4_t m; static uint8_t lut[IQP_LUT_SIZE]; static int built;
         static iqlp_t lp; static int lp_on;
@@ -543,13 +591,13 @@ static void clean(const radio_frame_t *r) {
         if (lp_want != lp_on || b->lost) { iqlp_reset(&lp); lp_on = lp_want; }   /* no history across a gap */
         if (lp_on && b->n <= IQLP_MAX) {
             mrc4_iq(&m, (const int8_t *)src, b->n, iqlp_i(&lp), iqlp_q(&lp));
-            iqlp_phase(&lp, b->n, lut, b->ph);
-        } else mrc4_phase(&m, (const int8_t *)src, b->n, lut, b->ph);
+            iqlp_phase(&lp, b->n, lut, g_raw);
+        } else mrc4_phase(&m, (const int8_t *)src, b->n, lut, g_raw);
         four_heard(m.p, 256);
     } else if ((r->u.h.fmt & IQP_FMT_MASK) == IQP_FMT_PH8X2) {
         static pair_t pair; static uint8_t lut[IQP_LUT_SIZE]; static int built;
         if (!built) { iqp_build_phase_lut(lut); built = 1; }
-        pair_phase(&pair, src, b->n, b->ant, lut, b->ph);
+        pair_phase(&pair, src, b->n, b->ant, lut, g_raw);
         __atomic_fetch_add(&g_pairs[(src[2] & IQP_PH8X2_PAIR) ? 1 : 0], 1u, __ATOMIC_RELAXED);
     } else if ((r->u.h.fmt & IQP_FMT_MASK) == IQP_FMT_IQ8_MRC4) {
         static uint8_t lut[IQP_LUT_SIZE]; static int built;
@@ -561,15 +609,25 @@ static void clean(const radio_frame_t *r) {
         memcpy(p, src, sizeof p);
         if (b->n > IQLP_MAX) b->n = IQLP_MAX;       /* no frame is longer */
         iqlp_load8(&lp, (const int8_t *)src + IQP_IQ8_MRC4_PRELUDE, b->n, (int)(IQP_IQ8_MRC4_UP(p[0]) & 3u));
-        if (lp_on) iqlp_phase(&lp, b->n, lut, b->ph);
-        else iqlp_bare(&lp, b->n, lut, b->ph);
+        /* While the offset is being learnt each block is corrected by what it says itself, as ever; without a picture
+         * nothing is learnt, and no block waits for it */
+        const int learn = g_blk.sure && !offset_known(b->ant);
+        for (int to; done < b->n; done = to) {
+            to = learn ? b->n : piece_end(done, b->n);
+            if (lp_on) iqlp_phase_part(&lp, done, to, lut, g_raw);
+            else iqlp_bare_part(&lp, done, to, lut, g_raw);
+            if (learn) block_measure(b);
+            block_part(b, done, to);
+        }
+        if (lp_on) iqlp_kept(&lp, b->n);
         float now[4];
         for (int a = 0; a < 4; a++) now[a] = (float)IQP_IQ8_MRC4_POWER(p[a]);
         four_heard(now, 128);
         const hb_report_t hb = hb_report(p[1], p[2]);
         headband_heard(r->run, &hb, signal_db(r->u.h.peak, r->gain));
-    } else memcpy(b->ph, src, (size_t)b->n);
-    block_done(b, r->t_us);
+    } else memcpy(g_raw, src, (size_t)b->n);
+    if (done < b->n) { block_measure(b); block_part(b, 0, b->n); }
+    block_end(b);
 }
 
 /* A field has ended: the radio hears where line 0 of the new one was, for its looks at the headband's antennas.
@@ -588,11 +646,9 @@ static void fields_tell(const block_t *b, uint32_t end) {
     radio_fields(b->run, end - (uint32_t)ago, len16);
 }
 
-#define PIECE 2048u                     /* samples: the scaler gets new lines this often, 2 at a time */
-static void decode(const block_t *b) {
-    const uint64_t t0 = now_us();
+static void decode(block_t *b) {
+    uint64_t t0 = now_us();
     const uint8_t *ph = b->ph;
-    noise(ph, b->n);
     K.samples += b->lost;
     const int gone = b->lost ? fm_cvbs_skip(&D, b->lost) : 0;
     if (gone > 1) V.parity.n += (unsigned)(gone - 1);  /* parity_next tells the fields apart by counting them */
@@ -601,6 +657,8 @@ static void decode(const block_t *b) {
      * not started to draw the next one over it. */
     for (unsigned n = (unsigned)b->n, k; n; n -= k, ph += k) {
         k = n < PIECE ? n : PIECE;
+        t0 += block_wait(b, (unsigned)b->n - n + k);
+        noise(ph, (int)k);
         const int ends = fm_cvbs_process_phase8(&D, ph, k) > 0;
         V.sent = b->ideal - (n - k + (unsigned)D.ph_pend_n + D.vb_len - (double)D.line_start) * 1e6 / RADIO_RATE;
         if (ends) { field_end(b->t_us); field_begin(); fields_tell(b, b->pos + (unsigned)b->n - (n - k)); }

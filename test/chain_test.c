@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /* The cleaner and the decoder as view.c chains them for four antennas combined on CP (IQP_FMT_IQ8_MRC4): channel filter
- * and phase, offset, antenna join, noise steps, then the decoder in pieces, the fields as field_grow copies them.
+ * and phase, offset, antenna join, noise steps (of whole frames here), then the decoder in pieces, the fields as field_grow copies them.
  *   chain_test gen <dir>                 synthetic streams (NTSC and PAL, colour, clean, noisy, weak, with an offset)
- *   chain_test run <file> [-k click] [-z] [-L 0]   one line: hashes of the phase bytes and of the fields
+ *   chain_test run <file> [-k click] [-z] [-L 0] [-p 1|2]   one line: hashes of the phase bytes and of the fields
+ *     -p: the cleaner hands a frame on in pieces, as view.c does: 1 with the offset measured first (the same bytes as
+ *     without -p), 2 with it measured after the frame once it is known (view.c's order)
  * The same program built as plain C and for aarch64 (NEON) must print the same lines (chain.test.ts). */
 #include <math.h>
 #include <stdint.h>
@@ -119,7 +121,9 @@ static void field_end(void) {
     nfields++;
 }
 
-static int run(const char *path, int despike, int odd, int lowpass) {
+static int piece_end(int from, int n) { return n - from > (int)PIECE + 16 ? from + (int)PIECE : n; }
+
+static int run(const char *path, int despike, int odd, int lowpass, int pieces) {
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); return 1; }
     fseek(f, 0, SEEK_END);
@@ -144,7 +148,7 @@ static int run(const char *path, int despike, int odd, int lowpass) {
         o += hdr[0] * w; at += hdr[0];
     }
     static const int sizes[] = { 8176, 4095, 37, 1000, 16, 8, 3, 2048, 8191, 17, 33, 1, 7000 };
-    static uint8_t lut[IQP_LUT_SIZE], ph[IQLP_MAX];
+    static uint8_t lut[IQP_LUT_SIZE], ph[IQLP_MAX], raw[IQLP_MAX];
     static iqlp_t lp;
     iqp_build_phase_lut(lut);
     iqlp_reset(&lp);
@@ -157,7 +161,24 @@ static int run(const char *path, int despike, int odd, int lowpass) {
         int n = odd ? sizes[j % (sizeof sizes / sizeof *sizes)] : FRAME;
         if (n > total - at) n = (int)(total - at);
         const uint8_t *p = s + at;
-        if (iq) {
+        if (iq && pieces) {
+            iqlp_load8(&lp, (const int8_t *)(s + 2 * at), n, up[at]);
+            const int first = pieces == 1 || !offset_known(0);
+            float d[2];
+            for (int done = 0, to; done < n; done = to) {
+                to = first ? n : piece_end(done, n);
+                if (lowpass) iqlp_phase_part(&lp, done, to, lut, raw); else iqlp_bare_part(&lp, done, to, lut, raw);
+                if (first) offset_measure(raw, n, 0, 1, d);
+                for (int a = done, b; a < to; a = b) {          /* with the offset known, a piece at a time all the same */
+                    b = piece_end(a, to);
+                    offset_map(raw + a, ph + a, b - a, 0);
+                    antenna_join(&join, ph + a, b - a, (int)(j / 50 % 2), 1);
+                }
+            }
+            if (lowpass) iqlp_kept(&lp, n);
+            if (!first) offset_measure(raw, n, 0, 1, d);
+            p = ph;
+        } else if (iq) {
             iqlp_load8(&lp, (const int8_t *)(s + 2 * at), n, up[at]);
             if (lowpass) iqlp_phase(&lp, n, lut, ph); else iqlp_bare(&lp, n, lut, ph);
             float d[2];
@@ -193,12 +214,13 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    if (argc < 3 || strcmp(argv[1], "run")) { fprintf(stderr, "usage: chain_test gen <dir> | run <file> [-k click] [-z] [-L 0]\n"); return 2; }
-    int despike = CVBS_CLICK_IMPULSES, odd = 0, lowpass = 1;
+    if (argc < 3 || strcmp(argv[1], "run")) { fprintf(stderr, "usage: chain_test gen <dir> | run <file> [-k click] [-z] [-L 0] [-p 1|2]\n"); return 2; }
+    int despike = CVBS_CLICK_IMPULSES, odd = 0, lowpass = 1, pieces = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-k") && i + 1 < argc) despike = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-z")) odd = 1;
         else if (!strcmp(argv[i], "-L") && i + 1 < argc) lowpass = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) pieces = atoi(argv[++i]);
     }
-    return run(argv[2], despike, odd, lowpass);
+    return run(argv[2], despike, odd, lowpass, pieces);
 }

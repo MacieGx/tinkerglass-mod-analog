@@ -90,11 +90,12 @@ void offset_regain(void) {
     for (int a = 0; a < 4; a++) if (A[a].seen > 1) A[a].seen = 1;
 }
 
-void offset_remove(uint8_t *ph, int n, int ant, int measure, float d[2]) {
+/* What the block's bytes say of the offset goes into the map: that of the same block when called before offset_map, of
+ * the next one after it */
+void offset_measure(const uint8_t *raw, int n, int ant, int measure, float d[2]) {
     static unsigned now;
     float r, i;
     if (g_cos[0] == 0.0f) for (int a = 0; a < 4; a++) offset_forget(a);
-    const uint8_t *map = A[ant].map;
     if (++now - A[ant].last > AWAY && A[ant].seen > 1) A[ant].seen = 1;
     A[ant].last = now;
     if (!measure) A[ant].got = 0;
@@ -103,7 +104,7 @@ void offset_remove(uint8_t *ph, int n, int ant, int measure, float d[2]) {
             A[ant].take = A[ant].seen < 16 || A[ant].block++ % EVERY == 0;
             memset(A[ant].s, 0, sizeof A[ant].s);
         }
-        if (A[ant].take) sums(ph, n, A[ant].s);
+        if (A[ant].take) sums(raw, n, A[ant].s);
         if ((A[ant].got += n) >= MEASURE) {
             A[ant].got = 0;
             if (A[ant].take && solve(A[ant].s, &r, &i) && r * r + i * i < 0.5f) {
@@ -114,14 +115,23 @@ void offset_remove(uint8_t *ph, int n, int ant, int measure, float d[2]) {
             }
         }
     }
+    d[0] = A[ant].re;
+    d[1] = A[ant].im;
+}
+
+int offset_known(int ant) { return A[ant].seen >= 16; }
+
+void offset_map(const uint8_t *raw, uint8_t *ph, int n, int ant) {
+    if (g_cos[0] == 0.0f) for (int a = 0; a < 4; a++) offset_forget(a);
+    const uint8_t *map = A[ant].map;
     int k = 0;
 #if defined(__aarch64__)
     /* the map in 16 registers, four TBL/TBX of 64 bytes each: 1 cycle a sample against 4.5 for byte loads (llvm-mca, cortex-a55) */
     const uint8x16x4_t t0 = vld1q_u8_x4(map), t1 = vld1q_u8_x4(map + 64), t2 = vld1q_u8_x4(map + 128), t3 = vld1q_u8_x4(map + 192);
     const uint8x16_t c64 = vdupq_n_u8(64);
     for (; k + 32 <= n; k += 32) {
-        const uint8x16_t x = vld1q_u8(ph + k), x1 = vsubq_u8(x, c64), x2 = vsubq_u8(x1, c64), x3 = vsubq_u8(x2, c64);
-        const uint8x16_t y = vld1q_u8(ph + k + 16), y1 = vsubq_u8(y, c64), y2 = vsubq_u8(y1, c64), y3 = vsubq_u8(y2, c64);
+        const uint8x16_t x = vld1q_u8(raw + k), x1 = vsubq_u8(x, c64), x2 = vsubq_u8(x1, c64), x3 = vsubq_u8(x2, c64);
+        const uint8x16_t y = vld1q_u8(raw + k + 16), y1 = vsubq_u8(y, c64), y2 = vsubq_u8(y1, c64), y3 = vsubq_u8(y2, c64);
         uint8x16_t r = vqtbl4q_u8(t0, x), u = vqtbl4q_u8(t0, y);
         r = vqtbx4q_u8(r, t1, x1); u = vqtbx4q_u8(u, t1, y1);
         r = vqtbx4q_u8(r, t2, x2); u = vqtbx4q_u8(u, t2, y2);
@@ -130,7 +140,10 @@ void offset_remove(uint8_t *ph, int n, int ant, int measure, float d[2]) {
         vst1q_u8(ph + k + 16, u);
     }
 #endif
-    for (; k < n; k++) ph[k] = map[ph[k]];
-    d[0] = A[ant].re;
-    d[1] = A[ant].im;
+    for (; k < n; k++) ph[k] = map[raw[k]];
+}
+
+void offset_remove(uint8_t *ph, int n, int ant, int measure, float d[2]) {
+    offset_measure(ph, n, ant, measure, d);
+    offset_map(ph, ph, n, ant);
 }

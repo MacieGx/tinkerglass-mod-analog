@@ -73,22 +73,33 @@ static inline void phase16(int16x8_t i0, int16x8_t q0, int16x8_t i1, int16x8_t q
 }
 #endif
 
-void iqlp_phase(iqlp_t *s, int n, const uint8_t *lut, uint8_t *ph)
+void iqlp_phase_part(iqlp_t *s, int from, int to, const uint8_t *lut, uint8_t *ph)
 {
-    if (n <= 0) return;
+    if (to <= from) return;
     if (!s->have) {             /* the stream begins: as if its first sample had come before */
         for (int k = 0; k < 8; k++) { s->i[k] = s->i[8]; s->q[k] = s->q[8]; }
         s->have = 1;
     }
     /* output k: sample k - 3, which is at [k + 5], from [k + 2 .. k + 8] */
     const int16_t *xi = s->i + 5, *xq = s->q + 5;
-    int k = 0;
+    int k = from;
 #if defined(__aarch64__)
-    for (; k + 16 <= n; k += 16) phase16(fir8(xi + k), fir8(xq + k), fir8(xi + k + 8), fir8(xq + k + 8), lut, ph + k);
+    for (; k + 16 <= to; k += 16) phase16(fir8(xi + k), fir8(xq + k), fir8(xi + k + 8), fir8(xq + k + 8), lut, ph + k);
 #endif
-    for (; k < n; k++) ph[k] = phase_of(fir(xi + k), fir(xq + k), lut);
+    for (; k < to; k++) ph[k] = phase_of(fir(xi + k), fir(xq + k), lut);
+}
+
+void iqlp_kept(iqlp_t *s, int n)
+{
+    if (n <= 0) return;
     memmove(s->i, s->i + n, 8 * sizeof *s->i);
     memmove(s->q, s->q + n, 8 * sizeof *s->q);
+}
+
+void iqlp_phase(iqlp_t *s, int n, const uint8_t *lut, uint8_t *ph)
+{
+    iqlp_phase_part(s, 0, n, lut, ph);
+    iqlp_kept(s, n);
 }
 
 void iqlp_load8(iqlp_t *s, const int8_t *iq, int n, int up)
@@ -106,12 +117,14 @@ void iqlp_load8(iqlp_t *s, const int8_t *iq, int n, int up)
     for (; k < n; k++) { i[k] = (int16_t)(iq[2 * k] * (128 >> up)); q[k] = (int16_t)(iq[2 * k + 1] * (128 >> up)); }
 }
 
-void iqlp_bare(const iqlp_t *s, int n, const uint8_t *lut, uint8_t *ph)
+void iqlp_bare_part(const iqlp_t *s, int from, int to, const uint8_t *lut, uint8_t *ph)
 {
     const int16_t *i = s->i + 8, *q = s->q + 8;
-    int k = 0;
+    int k = from;
 #if defined(__aarch64__)
-    for (; k + 16 <= n; k += 16) phase16(vld1q_s16(i + k), vld1q_s16(q + k), vld1q_s16(i + k + 8), vld1q_s16(q + k + 8), lut, ph + k);
+    for (; k + 16 <= to; k += 16) phase16(vld1q_s16(i + k), vld1q_s16(q + k), vld1q_s16(i + k + 8), vld1q_s16(q + k + 8), lut, ph + k);
 #endif
-    for (; k < n; k++) ph[k] = phase_of(i[k], q[k], lut);
+    for (; k < to; k++) ph[k] = phase_of(i[k], q[k], lut);
 }
+
+void iqlp_bare(const iqlp_t *s, int n, const uint8_t *lut, uint8_t *ph) { iqlp_bare_part(s, 0, n, lut, ph); }
