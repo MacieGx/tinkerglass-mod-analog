@@ -442,8 +442,9 @@ static inline int sync_idle_run(const int16_t *vs, int maxg, int32_t lo, int32_t
 /* ====================================================================================
  * Kernel 3: luma FIR, symmetric, half length K
  *   y[m] = c[0] x[m] + sum_j c[j] (x[m-j] + x[m+j]) / 2,   n a multiple of 8
+ * `plus`: x[m] added to that (saturating, last), in the same pass
  * ==================================================================================== */
-static void luma_fir(const int16_t *x, int n, const int16_t *c, int K, int16_t *y)
+static void luma_fir(const int16_t *x, int n, const int16_t *c, int K, int16_t *y, int plus)
 {
     if (K <= 3) {
         const int16_t k1 = K >= 1 ? c[1] : 0, k2 = K >= 2 ? c[2] : 0, k3 = K >= 3 ? c[3] : 0;
@@ -458,21 +459,26 @@ static void luma_fir(const int16_t *x, int n, const int16_t *c, int K, int16_t *
             int16x8_t b2 = vhaddq_s16(vld1q_s16(x + m + 6), vld1q_s16(x + m + 10));
             int16x8_t a3 = vhaddq_s16(vld1q_s16(x + m - 3), vld1q_s16(x + m + 3));
             int16x8_t b3 = vhaddq_s16(vld1q_s16(x + m + 5), vld1q_s16(x + m + 11));
+            const int16x8_t xa = a0, xb = b0;
             a0 = vqrdmulhq_s16(a0, c0); b0 = vqrdmulhq_s16(b0, c0);
             a1 = vqrdmulhq_s16(a1, c1); b1 = vqrdmulhq_s16(b1, c1);
             a2 = vqrdmulhq_s16(a2, c2); b2 = vqrdmulhq_s16(b2, c2);
             a3 = vqrdmulhq_s16(a3, c3); b3 = vqrdmulhq_s16(b3, c3);
             a0 = vqaddq_s16(a0, a1); b0 = vqaddq_s16(b0, b1);
             a2 = vqaddq_s16(a2, a3); b2 = vqaddq_s16(b2, b3);
-            vst1q_s16(y + m,     vqaddq_s16(a0, a2));
-            vst1q_s16(y + m + 8, vqaddq_s16(b0, b2));
+            a0 = vqaddq_s16(a0, a2); b0 = vqaddq_s16(b0, b2);
+            if (plus) { a0 = vqaddq_s16(a0, xa); b0 = vqaddq_s16(b0, xb); }
+            vst1q_s16(y + m,     a0);
+            vst1q_s16(y + m + 8, b0);
         }
         for (; m < n; m += 8) {
-            const int16x8_t a0 = vqrdmulhq_s16(vld1q_s16(x + m), c0);
+            const int16x8_t xa = vld1q_s16(x + m);
+            const int16x8_t a0 = vqrdmulhq_s16(xa, c0);
             const int16x8_t a1 = vqrdmulhq_s16(vhaddq_s16(vld1q_s16(x + m - 1), vld1q_s16(x + m + 1)), c1);
             const int16x8_t a2 = vqrdmulhq_s16(vhaddq_s16(vld1q_s16(x + m - 2), vld1q_s16(x + m + 2)), c2);
             const int16x8_t a3 = vqrdmulhq_s16(vhaddq_s16(vld1q_s16(x + m - 3), vld1q_s16(x + m + 3)), c3);
-            vst1q_s16(y + m, vqaddq_s16(vqaddq_s16(a0, a1), vqaddq_s16(a2, a3)));
+            const int16x8_t r = vqaddq_s16(vqaddq_s16(a0, a1), vqaddq_s16(a2, a3));
+            vst1q_s16(y + m, plus ? vqaddq_s16(r, xa) : r);
         }
 #else
         for (int m = 0; m < n; m++) {
@@ -480,7 +486,8 @@ static void luma_fir(const int16_t *x, int n, const int16_t *c, int K, int16_t *
             const int32_t t1 = q15mul(hadd16(x[m - 1], x[m + 1]), k1);
             const int32_t t2 = q15mul(hadd16(x[m - 2], x[m + 2]), k2);
             const int32_t t3 = q15mul(hadd16(x[m - 3], x[m + 3]), k3);
-            y[m] = (int16_t)qadd16(qadd16(t0, t1), qadd16(t2, t3));
+            const int32_t r = qadd16(qadd16(t0, t1), qadd16(t2, t3));
+            y[m] = (int16_t)(plus ? qadd16(r, x[m]) : r);
         }
 #endif
         return;
@@ -489,7 +496,7 @@ static void luma_fir(const int16_t *x, int n, const int16_t *c, int K, int16_t *
     for (int m = 0; m < n; m++) {
         int32_t acc = q15mul(x[m], c[0]);
         for (int j = 1; j <= K; j++) acc = qadd16(acc, q15mul(hadd16(x[m - j], x[m + j]), c[j]));
-        y[m] = (int16_t)acc;
+        y[m] = (int16_t)(plus ? qadd16(acc, x[m]) : acc);
     }
 }
 
@@ -1276,12 +1283,7 @@ static void comb_luma(fm_cvbs_demod_t *d, int si, const int16_t *x, int i0, int 
     d->comb_line[k1] = d->line_ctr;
     d->comb_valid[k1] = 1;
     const int16_t *l = t + COMB_LEAD + 3;
-    luma_fir(l, n, d->comb_fir, CVBS_COMB_K, y);
-#if CVBS_NEON
-    for (int i = 0; i < n; i += 8) vst1q_s16(y + i, vqaddq_s16(vld1q_s16(y + i), vld1q_s16(l + i)));
-#else
-    for (int i = 0; i < n; i++) y[i] = (int16_t)qadd16(y[i], l[i]);
-#endif
+    luma_fir(l, n, d->comb_fir, CVBS_COMB_K, y, 1);
 }
 
 /* ====================================================================================
@@ -1620,7 +1622,7 @@ static void decode_scanline(fm_cvbs_demod_t *d, const int16_t *line, int avail, 
     if (use_chroma && i0 >= COMB_LEAD && i0 + yn + 32 <= CVBS_LINE_MAX)
         comb_luma(d, si, act, i0, yn, (int16_t)sat16((int32_t)(blank_avg * Q13_F)), e_c, e_s, yb);
     else
-        luma_fir(act, yn, d->fir_c[si], d->fir_k[si], yb);
+        luma_fir(act, yn, d->fir_c[si], d->fir_k[si], yb, 0);
     for (int i = yn; i < yn + 16; i++) yb[i] = 0;
     if (d->wk) d->tip_noise[y] = (uint8_t)(d->tip_noise[y] * d->wk_tip / 256);   /* grey lines' notch filter is as narrow */
 
