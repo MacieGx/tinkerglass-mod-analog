@@ -134,8 +134,6 @@ static const float BURST_NOM[2] = { 0.2f, 0.2142857f };
 /* Blanking->white span as a multiple of the sync pulse height: NTSC 100/40 IRE, PAL 700/300 mV */
 static const float SPAN_PER_SYNC[2] = { 2.5f, 2.3333333f };
 
-/* Black above blanking, as a part of that span: NTSC's 7.5 IRE setup */
-static const float SETUP[2] = { 0.075f, 0.0f };
 #define LEVEL_CLEAN_NOISE 5     /* line_noise below which a line may teach the levels (BURST_BEGIN in picture.h) */
 
 /* ====================================================================================
@@ -1454,7 +1452,7 @@ static void decode_scanline(fm_cvbs_demod_t *d, const int16_t *line, int avail, 
         int64_t s4 = 0, q4 = 0;
         for (int j = 0; j < nb; j++) { const int32_t a = lb[d->st_s0 + 4 * j] + lb[d->st_s0 + 4 * j + 1] + lb[d->st_s0 + 4 * j + 2] + lb[d->st_s0 + 4 * j + 3]; s4 += a; q4 += (int64_t)a * a; }
         const float mb = nb ? (float)s4 / (float)nb : 0.0f, vb = nb ? (float)q4 / (float)nb - mb * mb : 0.0f;
-        const float sd = __builtin_sqrtf(vb > 0.0f ? vb : 0.0f) * 0.25f / Q13_F * 219.0f * inv_video_span / (1.0f - SETUP[si]);
+        const float sd = __builtin_sqrtf(vb > 0.0f ? vb : 0.0f) * 0.25f / Q13_F * 219.0f * inv_video_span;
         d->tip_noise[y] = (uint8_t)(sd * 4.0f > 255.0f ? 255.0f : sd * 4.0f);
         if (y == 0) weak_field(d);
         if (y >= 10 && y + 10 < active_h) { d->wk_hist[d->tip_noise[y] >> 2 > 63 ? 63 : d->tip_noise[y] >> 2]++; d->wk_n++; }
@@ -1634,10 +1632,11 @@ static void decode_scanline(fm_cvbs_demod_t *d, const int16_t *line, int avail, 
     pc.cidx  = d->pc_idx[si];
     pc.simd  = d->px_simd[si];
     {
-        const float b = (blank_avg + SETUP[si] * video_span) * Q13_F;
+        /* Black is the blanking level in NTSC too: FPV cameras send no 7.5 IRE setup, and taking it off cut their shadows */
+        const float b = blank_avg * Q13_F;
         pc.blank = (int16_t)sat16((int32_t)(b < 0.0f ? b - 0.5f : b + 0.5f));
         /* Q13 radians -> Q6 pixel units: 255 * 64 / (span * 8192), as mantissa * 2^sy */
-        float gy = (255.0f * 64.0f / Q13_F) * inv_video_span / (1.0f - SETUP[si]);
+        float gy = (255.0f * 64.0f / Q13_F) * inv_video_span;
         int sy = 0;
         while (gy >= 1.0f && sy < 12) { gy *= 0.5f; sy++; }
         const int32_t q = (int32_t)(gy * 32768.0f + 0.5f);
@@ -1663,7 +1662,7 @@ static void decode_scanline(fm_cvbs_demod_t *d, const int16_t *line, int avail, 
      * matrix also carries the rotation by e^{-j w shift}. */
     chroma_cfg_t cc;
     {
-        const float ku = 255.0f * chroma_scale / (1.0f - SETUP[si]);
+        const float ku = 255.0f * chroma_scale;
         const float uu =  ku * e_c, uv = -ku * e_s;                     /* U = uu*u + uv*v */
         const float vu = -ku * e_s * v_sign, vv = -ku * e_c * v_sign;   /* V = vu*u + vv*v */
         const float cs = d->lo_cos[si][shift], ss = d->lo_sin[si][shift];

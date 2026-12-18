@@ -29,6 +29,8 @@ static double gauss(void) {
 /* Composite level in IRE at time t: sync, a burst of `burst` x 20 IRE peak, and a flat colour of
  * `chroma` x the burst's amplitude; in PAL, V changes its sign from line to line. */
 static double detail;          /* Hz: upright stripes in place of the colour */
+static double level = 45;      /* IRE: the picture's brightness */
+static int bar;                /* a white bar at the right: a picture dark all over gives the decoder no white to scale by */
 static double composite(double t, double burst, double chroma) {
     const double tf = fmod(t, FIELD), h = fmod(t, LINE), us = h * 1e6, wt = 2 * M_PI * FSC * t;
     if (tf < 3 * LINE) return fmod(tf, LINE / 2) < 27.1e-6 ? -40 : 0;
@@ -36,8 +38,9 @@ static double composite(double t, double burst, double chroma) {
     const double v = pal && ((long)(t / LINE) & 1) ? -1 : 1;
     if (us > 5.6 && us < 7.8) return pal ? 21.4 * burst * (-cos(wt) - v * sin(wt)) / sqrt(2) : -20 * burst * cos(wt);
     if (tf < 20 * LINE || us < 10.5 || us > 62) return 0;
+    if (bar && us > 45) return 100;
     if (detail > 0) return 45 + 20 * cos(2 * M_PI * detail * h);
-    return 45 + 20 * burst * chroma * (cos(2.2) * cos(wt) - v * sin(2.2) * sin(wt));
+    return level + 20 * burst * chroma * (cos(2.2) * cos(wt) - v * sin(2.2) * sin(wt));
 }
 
 /* The picture of the last FIELDS - WARM fields, 80 pixels in the middle of each row averaged */
@@ -131,7 +134,22 @@ static double stripes(double f) {
         for (int x = 200; x < 440; x++) { const double g = (d.fb[y * CVBS_OUT_W + x] >> 8) & 255; m += g / 240; q += g * g / 240; }
         sum += sqrt(2 * (q - m * m)) / 40;
     }
-    return sum / (0.2 * 255 / (pal ? 1 : 0.925));
+    return sum / (0.2 * 255);
+}
+
+/* Black is the blanking level, and what the camera sends just above it is not black yet */
+static int grey_at(double ire) {
+    level = ire; bar = 1;
+    run(1.0, 0, 0.0, px);
+    level = 45; bar = 0;
+    long sum = 0;
+    for (int y = 100; y < 140; y++) sum += px[FIELDS - WARM - 1][y][1];
+    return (int)(sum / 40);
+}
+static void shadows(void) {
+    const int black = grey_at(0), dark = grey_at(4), white = grey_at(100);
+    printf("blanking level %d, 4 IRE %d, 100 IRE %d\n", black, dark, white);
+    CHECK(black <= 3 && dark >= black + 6 && dark <= 16 && white >= 250, "%s: %d, %d, %d", pal ? "PAL" : "NTSC", black, dark, white);
 }
 
 /* A flat colour at phase noise `sigma`: the spread of R - B and of G over single pixels, the mean of R - B, and the
@@ -214,6 +232,7 @@ int main(int argc, char **argv) {
     for (pal = 0; pal < 2; pal++) {
         weak_signal();
         colours();
+        shadows();
         const double s2 = stripes(2e6), s3 = stripes(3e6);
         printf("stripes of 2 MHz come out at %.2f, of 3 MHz at %.2f\n", s2, s3);
         CHECK(s2 > 0.8 && s3 > 0.7, "%s: %.2f, %.2f", pal ? "PAL" : "NTSC", s2, s3);
