@@ -84,6 +84,9 @@ static struct {
     pace_t p;
     int on, quit;               /* on: the panel can follow */
     unsigned sets, n, tears; double sum, max;           /* of the rows: from the radio to the panel */
+    /* for the flight log, [0] noisy fields, [1] clear ones: how many, those with rows written after the panel had passed
+     * them, such groups of rows, and by how much at most (us) */
+    struct { unsigned fields, late, groups; double most; } late[2];
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 #define STARTS 6
@@ -231,6 +234,8 @@ static void *scaler(void *arg) {
         picture_begin(&s, f);
         screen_buf_t *b = NULL;
         int lines = 0, rows = 0, state;
+        unsigned late = 0;
+        double most = 0;
         uint64_t busy = 0;
         pthread_mutex_lock(&G.mu);
         const int follow = G.on && !G.p.off;
@@ -268,6 +273,8 @@ static void *scaler(void *arg) {
                                 const double w = pace_rows(&G.p, rows, t), all = t + w - (sent - (have - rows * f->h / g_height) * (f->h == 288 ? 64.0 : 63.5556));
                                 if (chase) {
                                     if (w > pace_period(&G.p) - 2000) G.tears++;
+                                    const double over = -(pace_off(&G.p, w) + PACE_AHEAD);
+                                    if (over > 0) { late++; if (over > most) most = over; }
                                     G.n++; G.sum += all; if (all > G.max) G.max = all;
                                 }
                             }
@@ -281,9 +288,14 @@ static void *scaler(void *arg) {
             busy += now_us() - t0;
         } while (state == GROWING);
 
-        if (learn && state == SHOW && P.clear[i]) {
+        if (learn && state == SHOW) {
+            const int clear = P.clear[i] != 0;
             pthread_mutex_lock(&G.mu);
-            pace_end(&G.p);
+            if (chase) {
+                G.late[clear].fields++; G.late[clear].late += late > 0; G.late[clear].groups += late;
+                if (most > G.late[clear].most) G.late[clear].most = most;
+            }
+            if (clear) pace_end(&G.p);
             pthread_mutex_unlock(&G.mu);
         }
         if (chase) {
@@ -938,13 +950,20 @@ static void flight_report(int mhz, uint64_t t, uint64_t start) {
         if (lk.weak) snprintf(share + w, sizeof share - w, " (%+.1f in %u%% under %d dB)", lk.weak_db / lk.weak * HB_SIDES, lk.weak * 100 / looks, WEAK_DB);
     }
     single0 += one; pair0 += two;
+    char late[200] = "";
+    pthread_mutex_lock(&G.mu);
+    if (G.late[0].fields + G.late[1].fields)
+        snprintf(late, sizeof late, " | late at the panel: %u of %u clear fields (%u groups of rows, %.2f ms at most), %u of %u noisy ones (%u, %.2f ms)",
+                 G.late[1].late, G.late[1].fields, G.late[1].groups, G.late[1].most / 1e3, G.late[0].late, G.late[0].fields, G.late[0].groups, G.late[0].most / 1e3);
+    memset(G.late, 0, sizeof G.late);
+    pthread_mutex_unlock(&G.mu);
     flight_log("t=%.0f %d MHz bw=%s fields/s=%.1f synced=%u%% noise=%.1f%% weak=%d signal_db=%d gain=%d | lost: decoder %.2f%% ring %.2f%% "
-               "pauses %u (%.0f ms) | gain changes %u, restarts %u | hook %.1f cycles/sample, usb %.1f | pairs %u%%%s",
+               "pauses %u (%.0f ms) | gain changes %u, restarts %u | hook %.1f cycles/sample, usb %.1f | pairs %u%%%s%s",
                (t - start) / 1e6, mhz, (g_flags & IQP_F_BW(15)) == IQP_F_BW(5) ? "20" : "10", f / s, f ? (V.synced - synced0) * 100 / f : 0,
                g_steps - steps0 ? (g_jumps - jumps0) * 100.0 / (g_steps - steps0) : 0, D.wk, signal_db(pk, pk_gain), pk_gain,
                (g_lost - lost0) * 100.0 / rate, (r.ring_lost - r0.ring_lost) * 100.0 / rate, r.pauses - r0.pauses, (r.paused - r0.paused) * 1000.0 / RADIO_RATE,
                r.gains - r0.gains, r.restarts - r0.restarts, r.packed - r0.packed ? (double)(r.pack_cycles - r0.pack_cycles) / (r.packed - r0.packed) : 0,
-               r.packed - r0.packed ? (double)(r.usb_cycles - r0.usb_cycles) / (r.packed - r0.packed) : 0, one + two ? two * 100u / (one + two) : 0u, share);
+               r.packed - r0.packed ? (double)(r.usb_cycles - r0.usb_cycles) / (r.packed - r0.packed) : 0, one + two ? two * 100u / (one + two) : 0u, share, late);
     last = t; lost0 = g_lost; jumps0 = g_jumps; steps0 = g_steps; fields0 = V.fields; synced0 = V.synced; r0 = r;
 }
 

@@ -76,7 +76,8 @@ In More > tinkerglass > Mods > Analog FPV (or `tg config analog key=value`):
 | `cp_offload` | on | All four antennas: the radio's idle second core (CP, `hook/cp_hook.c`) combines them instead of the goggles, and sends the combined I/Q (31 MB/s instead of 123 MB/s). The goggles still run `channel_filter` and take the phase. Without that core the goggles combine as before. The picture starts again within a second when it changes. |
 
 Every picture also writes `radio.log` beside `analog.status`: every 10 s the fields, sync, noise, the weak-picture level (`weak`, 0 off), signal, gain and
-the samples lost to the ring and to pauses, and each break of the stream with how long it was silent.
+the samples lost to the ring and to pauses, the fields with rows that came too late for the panel (clear and noisy
+ones apart), and each break of the stream with how long it was silent.
 
 ### Gain
 
