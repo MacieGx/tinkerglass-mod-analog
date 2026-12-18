@@ -77,6 +77,10 @@ static void make_map(uint8_t map[256], float re, float im) {
  * combined come in frames of 3966) */
 #define MEASURE 8000
 static struct { uint8_t map[256]; float re, im, s[5]; unsigned seen, block, last; int got, take; } A[4];
+static unsigned g_now;                  /* blocks measured, of all antennas */
+
+/* at block `now` the antenna has been away for too long */
+static int away(int ant, unsigned now) { return now - A[ant].last > AWAY; }
 
 void offset_forget(int ant) {
     if (g_cos[0] == 0.0f) tables();
@@ -93,11 +97,10 @@ void offset_regain(void) {
 /* What the block's bytes say of the offset goes into the map: that of the same block when called before offset_map, of
  * the next one after it */
 void offset_measure(const uint8_t *raw, int n, int ant, int measure, float d[2]) {
-    static unsigned now;
     float r, i;
     if (g_cos[0] == 0.0f) for (int a = 0; a < 4; a++) offset_forget(a);
-    if (++now - A[ant].last > AWAY && A[ant].seen > 1) A[ant].seen = 1;
-    A[ant].last = now;
+    if (away(ant, ++g_now) && A[ant].seen > 1) A[ant].seen = 1;
+    A[ant].last = g_now;
     if (!measure) A[ant].got = 0;
     else {
         if (!A[ant].got) {
@@ -119,7 +122,8 @@ void offset_measure(const uint8_t *raw, int n, int ant, int measure, float d[2])
     d[1] = A[ant].im;
 }
 
-int offset_known(int ant) { return A[ant].seen >= 16; }
+/* as the next offset_measure will find it */
+int offset_known(int ant) { return A[ant].seen >= 16 && !away(ant, g_now + 1); }
 
 void offset_map(const uint8_t *raw, uint8_t *ph, int n, int ant) {
     if (g_cos[0] == 0.0f) for (int a = 0; a < 4; a++) offset_forget(a);
