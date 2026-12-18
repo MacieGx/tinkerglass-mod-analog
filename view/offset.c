@@ -2,6 +2,9 @@
 #include "offset.h"
 #include <math.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* With an offset d (signal = 1) the phase p reads p + Im(d e^-jp), nearly. Its third difference h is
  * small for the video itself away from edges, and the rest follows g, the third difference of e^-jp:
@@ -111,7 +114,23 @@ void offset_remove(uint8_t *ph, int n, int ant, int measure, float d[2]) {
             }
         }
     }
-    for (int k = 0; k < n; k++) ph[k] = map[ph[k]];
+    int k = 0;
+#if defined(__aarch64__)
+    /* the map in 16 registers, four TBL/TBX of 64 bytes each: 1 cycle a sample against 4.5 for byte loads (llvm-mca, cortex-a55) */
+    const uint8x16x4_t t0 = vld1q_u8_x4(map), t1 = vld1q_u8_x4(map + 64), t2 = vld1q_u8_x4(map + 128), t3 = vld1q_u8_x4(map + 192);
+    const uint8x16_t c64 = vdupq_n_u8(64);
+    for (; k + 32 <= n; k += 32) {
+        const uint8x16_t x = vld1q_u8(ph + k), x1 = vsubq_u8(x, c64), x2 = vsubq_u8(x1, c64), x3 = vsubq_u8(x2, c64);
+        const uint8x16_t y = vld1q_u8(ph + k + 16), y1 = vsubq_u8(y, c64), y2 = vsubq_u8(y1, c64), y3 = vsubq_u8(y2, c64);
+        uint8x16_t r = vqtbl4q_u8(t0, x), u = vqtbl4q_u8(t0, y);
+        r = vqtbx4q_u8(r, t1, x1); u = vqtbx4q_u8(u, t1, y1);
+        r = vqtbx4q_u8(r, t2, x2); u = vqtbx4q_u8(u, t2, y2);
+        r = vqtbx4q_u8(r, t3, x3); u = vqtbx4q_u8(u, t3, y3);
+        vst1q_u8(ph + k, r);
+        vst1q_u8(ph + k + 16, u);
+    }
+#endif
+    for (; k < n; k++) ph[k] = map[ph[k]];
     d[0] = A[ant].re;
     d[1] = A[ant].im;
 }
