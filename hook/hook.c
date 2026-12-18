@@ -882,7 +882,7 @@ static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t stride, uint32_t fmt,
  * frame that has no previous frame to go by: the first, the first after a pause (the gain may be another one) and
  * the first of another antenna, which is stronger by what made us change (recorded: 1 to 13 dB; a shift that is too
  * small wraps every sample of the frame, and one such frame in twenty leaves no picture) */
-static uint32_t pk_level(uint32_t rd, uint32_t n, uint32_t stride)
+COLD static uint32_t pk_level(uint32_t rd, uint32_t n, uint32_t stride)
 {
     const uint32_t step = 4u * stride;
     uint32_t pk = 0u;
@@ -933,7 +933,7 @@ COLD static void pk_nap(void)
 COLD static uint32_t pk_tick_left(uint32_t now, uint32_t cpt)
 {
     const uint32_t since = now - g_pk_tick;
-    const uint32_t left = cpt ? cpt - since % cpt : 0u;
+    const uint32_t left = cpt - since % cpt;          /* cpt is known before any stream (an M7 divides by 0 into 0) */
     if (left < cpt / 64u || XTASK_GET_TICK() - g_pk_tickn != since / cpt) return 0u;
     return left;
 }
@@ -1089,6 +1089,7 @@ COLD static uint32_t cp_run_job(uint32_t op, uint32_t flg, uint32_t src, uint32_
 }
 
 COLD static uint32_t pk_await(uint32_t base, uint32_t off, uint32_t need, uint32_t cpt);
+COLD static void pk_lat(uint32_t e);
 
 /* The first `first` samples of a frame are combined as soon as they are in, the rest when the frame is: only the rest's
  * combining lies between the frame's last sample and its sending (0.2 of 0.4 ms). *n may come back shorter: a pause. */
@@ -1122,6 +1123,7 @@ COLD static int32_t pk_pack_cp_pipe(void *dev, uint8_t *prev_buf, uint32_t frame
             const uint32_t u0 = REG32(DWT_CYCCNT);
             sent = usb_send_all(dev, prev_buf, frame_bytes);
             *usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
+            pk_lat(*rd);
             prev_buf = (uint8_t *)0;
         }
         if (!cp_wait_job(seq)) return -1;
@@ -1214,6 +1216,9 @@ COLD static void pk_start(uint32_t base, uint32_t ant_mask, uint32_t flags)
     hb_reset();                 /* the search may have left them on the headband */
     pk_ring_arm(base, ant_mask);
 }
+
+/* once, not inlined at each of its calls: the image is full */
+COLD static uint32_t pk_pick_shift(uint32_t fmt, uint32_t peak, uint32_t cur) { return iqp_pick_shift(fmt, peak, cur); }
 
 COLD static void pk_stats_init(struct iqp_stats *st)
 {
@@ -1329,7 +1334,7 @@ COLD static void pk_count_full(uint32_t rd, uint32_t n, uint32_t stride)
 
 /* A frame of n samples was read, up to rd. Returns its gain for the frame's header */
 __attribute__((noinline))
-static uint32_t fg_frame(uint32_t base, uint32_t rd, uint32_t stride, uint32_t peak, uint32_t n)
+COLD static uint32_t fg_frame(uint32_t base, uint32_t rd, uint32_t stride, uint32_t peak, uint32_t n)
 {
     const uint32_t bytes = n * 4u * stride;
     if (!g_fg.on) return 0u;
@@ -1433,6 +1438,16 @@ COLD static uint32_t pk_await(uint32_t base, uint32_t off, uint32_t need, uint32
     }
 }
 
+/* The radio's own delay for the goggles: how long ago the sample at ring offset e (a frame's last, just sent) was written */
+static uint32_t g_lat_base, g_lat[4];  /* sum, most, least, count: core cycles */
+COLD static void pk_lat(uint32_t e)
+{
+    const uint32_t wr = REG32(g_lat_base + 0x5cu);     /* a stalled ring gives one wrong value: the goggles see a stall anyway */
+    const uint32_t w = wr - PK_RING_BASE, c = (((w >= e ? w - e : w + PK_RING_LEN - e) >> 6) * g_pk_gw.c4k) >> 6;
+    g_lat[0] += c; g_lat[3]++;
+    if (c < g_lat[2]) g_lat[2] = c;     /* (the most is not kept: max_backlog shows the tail) */
+}
+
 #define PK_LATE  5u              /* a frame may be this part of a ms late for the sake of the other tasks */
 #define PK_SPINS 4u             /* short waits for one frame, then a tick: the writer may have stopped */
 
@@ -1499,6 +1514,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
 
     struct iqp_stats st;
     pk_stats_init(&st);
+    g_lat_base = base; g_lat[0] = g_lat[3] = 0u; g_lat[2] = ~0u;
     const uint32_t t0 = XTASK_GET_TICK();
     struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED, IQP_STATUS(n, fmt, resumed),
                             frames * frame_bytes + (uint32_t)sizeof(st) };
@@ -1592,6 +1608,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
             const uint32_t u0 = REG32(DWT_CYCCNT);
             const int sent = usb_send_all(dev, cp_prev, frame_bytes);
             usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
+            pk_lat(rd);
             cp_prev = (uint8_t *)0;
             if (sent < 0) { ok = 0; break; }
             continue;
@@ -1638,14 +1655,14 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
         if (shift > IQP_SHIFT_MAX_IQ44) {
             /* first frame after arming: no previous frame to take the level from */
             if (cached) pk_dcache_invalidate(PK_RING_BASE, PK_RING_LEN);
-            shift = iqp_pick_shift(fmt, pk_level(rd, n, stride), shift);
+            shift = pk_pick_shift(fmt, pk_level(rd, n, stride), shift);
         } else if (other) {
             if (cached) {
                 const uint32_t bytes = take * 4u * stride, first = PK_RING_LEN - rd < bytes ? PK_RING_LEN - rd : bytes;
                 pk_dcache_invalidate(PK_RING_BASE + rd, first);
                 if (first < bytes) pk_dcache_invalidate(PK_RING_BASE, bytes - first);
             }
-            shift = iqp_pick_shift(fmt, pk_level(rd, take, stride), IQP_SHIFT_MAX_IQ44 + 1u);
+            shift = pk_pick_shift(fmt, pk_level(rd, take, stride), IQP_SHIFT_MAX_IQ44 + 1u);
         }
         const uint32_t whole = !other && take == n;
         other = 0u;
@@ -1709,9 +1726,9 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
         lost = 0u;
         gap = 0u;
         if (ph2) {
-            shift = iqp_pick_shift(fmt, take < 1024u ? peak : g_pk_peak2[0], shift);
-            shiftb = iqp_pick_shift(fmt, take < 1024u ? peak : g_pk_peak2[1], shiftb);
-        } else shift = iqp_pick_shift(fmt, peak, shift);
+            shift = pk_pick_shift(fmt, take < 1024u ? peak : g_pk_peak2[0], shift);
+            shiftb = pk_pick_shift(fmt, take < 1024u ? peak : g_pk_peak2[1], shiftb);
+        } else shift = pk_pick_shift(fmt, peak, shift);
         if (buf_cached && !ph2) pk_dcache_clean((uint32_t)(uintptr_t)buf, frame_bytes);
         const uint32_t c1 = REG32(DWT_CYCCNT);
         cycles += (uint32_t)(c1 - c0);
@@ -1734,6 +1751,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
     if (ok && cp_prev) {
         const uint32_t u0 = REG32(DWT_CYCCNT);
         if (usb_send_all(dev, cp_prev, frame_bytes) < 0) ok = 0;
+        pk_lat(rd);
         usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
     }
 
@@ -1757,6 +1775,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
     st.pack_cycles_hi = (uint32_t)(cycles >> 32);
     st.usb_cycles_lo = (uint32_t)usb_cycles;
     st.usb_cycles_hi = (uint32_t)(usb_cycles >> 32);
+    for (int i = 0; i < 4; i++) st.lat[i] = g_lat[i];
+    st.cycles_per_tick = g_cp_cpt;
     if (ok) {
         /* frames the receiver still expects are not coming if we bailed out; the stats
          * trailer is only meaningful after a complete stream */
@@ -1939,7 +1959,6 @@ static void odji_sdr_task_big(void *arg)
 {
     uint8_t fast[PK_FAST_LEN] __attribute__((aligned(32)));
     if (((uintptr_t)fast >> 20) == 0x200u) g_pk_fast = fast;
-    REG32(0x6117fff4u) = (uint32_t)(uintptr_t)fast;     /* test: where it went */
     odji_sdr_task(arg);
 }
 

@@ -178,7 +178,15 @@ static void clock_keep(void) {
     snprintf(t, sizeof t, "skew_ppm=%.2f\n", p.skew * 1e6);
     if (!later(LATER_CLOCK, g_clock, t)) return;
     next = s + 60;
-    snprintf(t, sizeof t, "panel: skew %.2f ppm, field %.3f us, rows %.2f ms ahead, clock %+.1f ppm\n", p.skew * 1e6, p.field, p.ahead / 1e3, p.clock);
+    /* the radio's delay, ring to USB, the minute's mean and the stream's least: the one part of the way to the panel the goggles cannot time */
+    static radio_stats_t r0;
+    radio_stats_t r;
+    radio_stats(&r);
+    const uint32_t n = r.lat_n - r0.lat_n;
+    const double lat = n ? (r.lat_us - r0.lat_us) / n / 1e3 : 0;
+    r0 = r;
+    snprintf(t, sizeof t, "panel: skew %.2f ppm, field %.3f us, rows %.2f ms ahead, clock %+.1f ppm, radio %.2f ms (least %.2f)\n",
+             p.skew * 1e6, p.field, p.ahead / 1e3, p.clock, lat, r.lat_least / 1e3);
     later(LATER_LOG, "", t);
 }
 

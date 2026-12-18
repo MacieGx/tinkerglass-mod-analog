@@ -346,6 +346,11 @@ static int chunk(const req_t *q, const req_t *next) {
     if (read_exact(&st, sizeof st) < 0 || st.magic != IQP_STATS_MAGIC) return -1;
     pthread_mutex_lock(&R.mu);
     R.st.ring_lost += st.lost; R.st.paused += st.paused; R.st.pauses += st.pauses;
+    if (st.lat[3] && st.cycles_per_tick) {
+        const double us = 1000.0 / st.cycles_per_tick, least = st.lat[2] * us;
+        R.st.lat_us += st.lat[0] * us; R.st.lat_n += st.lat[3];
+        if (!R.st.lat_least || least < R.st.lat_least) R.st.lat_least = (float)least;
+    }
     R.st.pack_cycles += (uint64_t)st.pack_cycles_hi << 32 | st.pack_cycles_lo; R.st.packed += st.samples; R.st.usb_cycles += (uint64_t)st.usb_cycles_hi << 32 | st.usb_cycles_lo;
     pthread_mutex_unlock(&R.mu);
     R.good_us = now_us();
