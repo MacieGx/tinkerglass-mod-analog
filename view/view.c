@@ -187,7 +187,8 @@ static void clock_keep(void) {
     snprintf(t, sizeof t, "skew_ppm=%.2f\n", p.skew * 1e6);
     if (!later(LATER_CLOCK, g_clock, t)) return;
     next = s + 60;
-    /* the radio's delay, ring to USB, the minute's mean and the stream's least: the one part of the way to the panel the goggles cannot time */
+    /* the radio's delay, ring to USB, the minute's mean and the stream's least: the one part of the way to the panel the
+     * goggles cannot time */
     static radio_stats_t r0;
     radio_stats_t r;
     radio_stats(&r);
