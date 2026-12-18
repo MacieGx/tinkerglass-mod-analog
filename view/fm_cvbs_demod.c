@@ -2424,7 +2424,28 @@ static void phase8_impulses(fm_cvbs_demod_t *d, const uint8_t *p, int n, const u
     uint8x16_t ph = vld1q_u8(p);
     int8x16_t dl = vreinterpretq_s8_u8(vsubq_u8(ph, vextq_u8(vdupq_n_u8(d->ph_prev), ph, 15)));
     int8x16_t e0 = vsetq_lane_s8(d->imp_e, vdupq_n_s8(0), 15);
-    for (int i = 0; i < n; i += 16) {
+    int i = 0;
+    /* Two groups a turn while both have the one after them: the in-order A55 overlaps their chains (llvm-mca: 2.6 cycles a
+     * sample for a group a turn). The same lanes as below; a step's size test is shared by both of its pairs. */
+    uint8x16_t g = vcgeq_s8(vqabsq_s8(dl), T);
+    for (; i + 32 < n; i += 32) {
+        const int8x16_t dn = vreinterpretq_s8_u8(vsubq_u8(vld1q_u8(p + i + 16), vld1q_u8(p + i + 15)));
+        const int8x16_t dm = vreinterpretq_s8_u8(vsubq_u8(vld1q_u8(p + i + 32), vld1q_u8(p + i + 31)));
+        const uint8x16_t gn = vcgeq_s8(vqabsq_s8(dn), T), gm = vcgeq_s8(vqabsq_s8(dm), T);
+        const int8x16_t d1 = vextq_s8(dl, dn, 1), d2 = vextq_s8(dn, dm, 1);
+        const uint8x16_t m1 = vandq_u8(vandq_u8(vcltzq_s8(veorq_s8(dl, d1)), g), vextq_u8(g, gn, 1));
+        const uint8x16_t m2 = vandq_u8(vandq_u8(vcltzq_s8(veorq_s8(dn, d2)), gn), vextq_u8(gn, gm, 1));
+        const int8x16_t e1 = vandq_s8(vhsubq_s8(d1, dl), vreinterpretq_s8_u8(m1));
+        const int8x16_t e2 = vandq_s8(vhsubq_s8(d2, dn), vreinterpretq_s8_u8(m2));
+        const int8x16_t o1 = vsubq_s8(vaddq_s8(dl, e1), vextq_s8(e0, e1, 15)), o2 = vsubq_s8(vaddq_s8(dn, e2), vextq_s8(e1, e2, 15));
+        vst1q_s16(out + i, vqrdmulhq_s16(vshll_n_s8(vget_low_s8(o1), 8), vk));
+        vst1q_s16(out + i + 8, vqrdmulhq_s16(vshll_n_s8(vget_high_s8(o1), 8), vk));
+        vst1q_s16(out + i + 16, vqrdmulhq_s16(vshll_n_s8(vget_low_s8(o2), 8), vk));
+        vst1q_s16(out + i + 24, vqrdmulhq_s16(vshll_n_s8(vget_high_s8(o2), 8), vk));
+        e0 = e2; dl = dm; g = gm;
+    }
+    if (i) ph = vld1q_u8(p + i);
+    for (; i < n; i += 16) {
         int8x16_t dn;
         uint8x16_t nx = ph;
         if (i + 16 < n) { nx = vld1q_u8(p + i + 16); dn = vreinterpretq_s8_u8(vsubq_u8(nx, vextq_u8(ph, nx, 15))); }
