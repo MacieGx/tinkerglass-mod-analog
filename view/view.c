@@ -37,8 +37,6 @@
 #include "headband.h"
 #include "hud.h"
 #include "later.h"
-static double g_aim = 750.0;
-#define PACE_AHEAD g_aim
 #include "pace.h"
 #include "picture.h"
 #include "radio.h"
@@ -89,7 +87,6 @@ static struct {
     /* for the flight log, [0] noisy fields, [1] clear ones: how many, those with rows written after the panel had passed
      * them, such groups of rows, and by how much at most (us) */
     struct { unsigned fields, late, groups; double most; } late[2];
-    struct { unsigned n, fields, late, groups; double sum, max, most, worst; } trial;
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 #define STARTS 6
@@ -172,26 +169,6 @@ static void clock_frame(const radio_frame_t *r) {
     G.p.skew = skew_now(&g_skew);
     g_seconds++;
     pthread_mutex_unlock(&G.mu);
-}
-
-static void trial(void) {
-    FILE *f = fopen("/dev/analog-aim", "r");
-    double aim;
-    if (!f) return;
-    const int ok = fscanf(f, "%lf", &aim) == 1 && aim >= 300 && aim <= 2000;
-    fclose(f);
-    pthread_mutex_lock(&G.mu);
-    if (ok) g_aim = aim;
-    const __typeof__(G.trial) r = G.trial;
-    memset(&G.trial, 0, sizeof G.trial);
-    const double ahead = G.p.ahead, middle = G.p.middle, clock = G.p.clock;
-    const unsigned sets = G.sets; const int set = G.p.set;
-    pthread_mutex_unlock(&G.mu);
-    if ((f = fopen("/dev/analog-trial", "a"))) {
-        fprintf(f, "%.1f %.0f %.0f %.0f %.1f %u %.1f %.1f %u %u %u %.1f %.1f\n", now_us() / 1e6, g_aim, ahead, middle, clock, r.n,
-                r.n ? r.sum / r.n : 0, r.max, r.fields, r.late, r.groups, r.most, sets + set / 10.0);
-        fclose(f);
-    }
 }
 
 /* Once a second */
@@ -298,10 +275,9 @@ static void *scaler(void *arg) {
                                 const double w = pace_rows(&G.p, rows, t), all = t + w - (sent - (have - rows * f->h / g_height) * (f->h == 288 ? 64.0 : 63.5556));
                                 if (chase) {
                                     if (w > pace_period(&G.p) - 2000) G.tears++;
-                                    const double over = -(pace_off(&G.p, w) + PACE_AHEAD);
+                                    const double over = -(pace_off(&G.p, w) + G.p.aim);
                                     if (over > 0) { late++; if (over > most) most = over; }
                                     G.n++; G.sum += all; if (all > G.max) G.max = all;
-                                    G.trial.n++; G.trial.sum += all; if (all > G.trial.max) G.trial.max = all;
                                 }
                             }
                             pthread_mutex_unlock(&G.mu);
@@ -318,7 +294,6 @@ static void *scaler(void *arg) {
             const int clear = P.clear[i] != 0;
             pthread_mutex_lock(&G.mu);
             if (chase) {
-                G.trial.fields++; G.trial.late += late > 0; G.trial.groups += late; if (most > G.trial.most) G.trial.most = most;
                 G.late[clear].fields++; G.late[clear].late += late > 0; G.late[clear].groups += late;
                 if (most > G.late[clear].most) G.late[clear].most = most;
             }
@@ -820,6 +795,7 @@ static uint32_t heard(const radio_frame_t *r) {
     return h->peak | (uint32_t)(hud_peak_gain(g_file != NULL, r->gain, g_gain) + 128) << 16 | ants << 24;
 }
 
+/* A frame of the radio or of a recording, in the cleaner or in the radio's own thread */
 static void frame_in(radio_frame_t *r) {
     pthread_mutex_lock(&C.mu);
     g_lost += r->u.h.lost;
@@ -839,7 +815,6 @@ static void frame_in(radio_frame_t *r) {
     clean(r);
 }
 
-/* The same in the radio's own thread (radio_direct) */
 static void frame_direct(radio_frame_t *r) {
     if (__atomic_load_n(&C.end, __ATOMIC_RELAXED)) return;
     if (r) { frame_in(r); return; }
@@ -847,6 +822,15 @@ static void frame_direct(radio_frame_t *r) {
     if (!C.end) C.end = 2;
     pthread_cond_broadcast(&C.cv);
     pthread_mutex_unlock(&C.mu);
+}
+
+/* How far ahead of the panel the rows are to be: the radio may have gone over to whole frames (radio_small) */
+static int aim_set(void) {
+    const int small = !g_file && radio_small();
+    pthread_mutex_lock(&G.mu);
+    G.p.aim = small ? PACE_AHEAD_SMALL : PACE_AHEAD;
+    pthread_mutex_unlock(&G.mu);
+    return small;
 }
 
 static void *cleaner(void *arg) {
@@ -1087,7 +1071,7 @@ int main(int argc, char **argv) {
     if (!fixed_flags) {
         flags = (set.wide ? RADIO_FLAGS_20 : RADIO_FLAGS)
               | (set.combine == 2 ? IQP_F_FOUR : set.combine ? IQP_F_COMBINE : 0u)
-              | (set.combine == 2 && set.cp_offload ? IQP_F_CP_OFFLOAD | IQP_F_SMALL : 0u)
+              | (set.combine == 2 && set.cp_offload ? IQP_F_CP_OFFLOAD : 0u)
               | (fast ? IQP_F_FAST_GAIN : 0u);
     }
     __atomic_store_n(&g_mrc4_dc, (flags & IQP_F_BW(15)) == IQP_F_BW(5) ? 3 : 2, __ATOMIC_RELAXED);
@@ -1117,7 +1101,7 @@ int main(int argc, char **argv) {
     uint64_t last = start;
     field_begin();
     first_in_line(PRIO_WORK);
-    if (!file && radio_small()) radio_direct(frame_direct);
+    if (aim_set()) radio_direct(frame_direct);
     else if (pthread_create(&cl, NULL, cleaner, NULL) != 0) goto out;
     else cleaning = 1;
     rc = 0;
@@ -1136,6 +1120,12 @@ int main(int argc, char **argv) {
             pthread_cond_broadcast(&C.cv);
             pthread_mutex_unlock(&C.mu);
         } else if (end) { fprintf(stderr, "the stream broke\n"); rc = 1; break; }
+        if (!cleaning && !radio_small()) {
+            if (g_status) flight_log("antennas: the radio's second core does not answer, all four combined on the goggles");
+            aim_set();
+            if (pthread_create(&cl, NULL, cleaner, NULL) != 0) { rc = 1; break; }
+            cleaning = 1;
+        }
         const uint64_t t = now_us();
         if (!g_status && t - last >= 2000000) { report((t - last) / 1e6); last = t; }
         if (g_status && t - last >= (g_fields < 60 ? 250000 : 1000000)) {
@@ -1155,8 +1145,6 @@ int main(int argc, char **argv) {
             if (!file && !fixed_flags && set.combine == 2 && set.cp_offload != cp_off) { flight_log("CP offload %s: the picture starts again", set.cp_offload ? "on" : "off"); rc = VIEW_RESTART; break; }
         }
         if (g_status) flight_report(mhz, t, start);
-        static uint64_t tried;
-        if (g_status && t - tried >= 250000) { tried = t; trial(); }
     }
 out:
     pthread_mutex_lock(&C.mu); C.end = 1; pthread_cond_broadcast(&C.cv); pthread_mutex_unlock(&C.mu);

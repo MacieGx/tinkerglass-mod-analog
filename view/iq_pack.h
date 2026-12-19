@@ -100,10 +100,10 @@ struct iqp_frame_hdr {
                                      three or four), IQP_FMT_IQ8X4, combined by the goggles */
 #define IQP_F_FAST_GAIN 0x100000u /* with IQP_F_HOLD: the hook follows the level itself (fastgain.h). Each frame's `shift`
                                      is then its samples' gain in dB + IQP_GAIN_ZERO, or 0 while the hook leaves the gain alone */
-#define IQP_F_CP_OFFLOAD 0x200000u /* with IQP_F_FOUR: run 4-antenna MRC on Sparrow2 CP core and send IQP_FMT_IQ8_MRC4 (4x less USB) */
-#define IQP_F_SMALL      0x400000u /* with IQP_F_CP_OFFLOAD: frames of IQP_SMALL_BYTES, sent without a closing packet, so that they come to lie
-                                     in a transfer that goes on: header, prelude, IQP_SMALL_N samples, 28 bytes, then a word that is
-                                     never 0 and arrives last. Requests are for multiples of IQP_SMALL_URB / IQP_SMALL_BYTES frames */
+#define IQP_F_CP_OFFLOAD 0x200000u /* with IQP_F_FOUR: Sparrow2's CP core combines the four antennas and sends IQP_FMT_IQ8_MRC4, in frames of
+                                     IQP_SMALL_BYTES without a closing packet, so that they come to lie in a transfer that goes on: header,
+                                     prelude, IQP_SMALL_N samples, 28 bytes, then a word that is never 0 and arrives last. Requests are
+                                     for multiples of IQP_SMALL_URB / IQP_SMALL_BYTES frames. Status 0: CP does not answer */
 #define IQP_SMALL_BYTES 4096u
 #define IQP_SMALL_N     2016u
 #define IQP_SMALL_URB   32768u

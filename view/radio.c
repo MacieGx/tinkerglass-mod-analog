@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "radio.h"
 #include "headband.h"
+#include "ram_free.h"
 #include "tg_contract.h"
 #include <dirent.h>
 #include <errno.h>
@@ -42,7 +43,9 @@ static struct {
     unsigned head;                      /* next URB to complete */
     unsigned off, len; int have;        /* the one being read is head - 1 */
     uint8_t *buf;
-    int small, urbs;                    /* IQP_F_SMALL; the transfers in use */
+    int antennas; uint32_t flags;       /* radio_start's */
+    int small, urbs;                    /* atomic: IQP_F_CP_OFFLOAD's small pieces; the transfers in use */
+    int refused;                        /* CP did not answer */
     uint8_t *sbuf[SMALL_URBS];          /* theirs then: the kernel's own memory, so that a piece is seen before its transfer ends */
     const uint8_t *twin[SMALL_URBS];    /* the same memory, cached (twins_find); NULL: not found */
     void (*direct)(radio_frame_t *);    /* atomic */
@@ -357,37 +360,14 @@ static void lines_drop(const uint8_t *p, unsigned n) {
 #endif
 }
 
-/* The kernel's own RAM without its reserved parts: pairs of begin and end */
-static int ram_free(uint64_t r[][2], int most) {
-    FILE *f = fopen("/proc/iomem", "r");
-    if (!f) return 0;
-    char l[200];
-    int n = 0, in = 0;
-    uint64_t at = 0, end = 0;
-    while (fgets(l, sizeof l, f)) {
-        unsigned long long a, b;
-        char name[120];
-        const int deep = l[0] != ' ' ? 0 : l[2] != ' ' ? 1 : 2;
-        if (deep > 1 || sscanf(l, " %llx-%llx : %119[^\n]", &a, &b, name) != 3) continue;
-        if (!deep) {
-            if (in && at < end && n < most) { r[n][0] = at; r[n++][1] = end; }
-            in = !strcmp(name, "System RAM");
-            at = a; end = b + 1;
-        } else if (in) {
-            if (at < a && n < most) { r[n][0] = at; r[n++][1] = a; }
-            if (b + 1 > at) at = b + 1;
-        }
-    }
-    if (in && at < end && n < most) { r[n][0] = at; r[n++][1] = end; }
-    fclose(f);
-    return n;
-}
-
 static void twins_find(void) {
     static uint64_t at[TWIN_PAGES];
     uint64_t r[48][2];
     const uint64_t t0 = now_us();
-    const int n = ram_free(r, 48), m = open("/dev/mem", O_RDONLY | O_CLOEXEC);
+    FILE *const io = fopen("/proc/iomem", "r");
+    const int n = io ? ram_free(io, r, 48) : 0;
+    if (io) fclose(io);
+    const int m = open("/dev/mem", O_RDONLY | O_CLOEXEC);
     unsigned found = 0, twins = 0;
     if (m < 0 || !n) { if (m >= 0) close(m); fprintf(stderr, "radio: its transfers are read past the cache\n"); return; }
     memset(at, 0, sizeof at);
@@ -399,8 +379,6 @@ static void twins_find(void) {
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (int k = 0; k < n && found < TWIN_PAGES; k++) {
-        /* the large pieces only: the small ones between the reservations are not where 32 KiB come from */
-        if (r[k][0] < 0x100000u || r[k][1] - r[k][0] < 0x100000u) continue;
         const uint64_t end = r[k][1] & ~(uint64_t)(PAGE - 1);
         for (uint64_t a = (r[k][0] + PAGE - 1) & ~(uint64_t)(PAGE - 1); a < end && found < TWIN_PAGES; a += 4u << 20) {
             const size_t len = end - a < (4u << 20) ? (size_t)(end - a) : 4u << 20;
@@ -509,8 +487,8 @@ static int chunk(const req_t *q, const req_t *next) {
     struct iqp_stats st;
     if (read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) return -1;
     const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
-    const unsigned bytes = R.small ? IQP_SMALL_BYTES : (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE :
-                            f == IQP_FMT_IQ8_MRC4 ? n * 2u + IQP_IQ8_MRC4_PRELUDE : n) + (unsigned)sizeof(struct iqp_frame_hdr);
+    const unsigned bytes = R.small ? IQP_SMALL_BYTES : (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE : n) + (unsigned)sizeof(struct iqp_frame_hdr);
+    if (R.small && !n) { R.refused = 1; return -1; }
     /* the hook counts from the ring's start: one begun anew in the middle is another run to both */
     if ((q->a[3] & IQP_F_CONTINUE) && !IQP_STATUS_RESUMED(r.status)) { R.pos = 0; R.run++; }
     if (bytes > RADIO_FRAME_MAX || (next && ask(next) < 0)) return -1;
@@ -676,6 +654,22 @@ static int stream(void) {
     return chunk(&q, &last) < 0 || chunk(&last, NULL) < 0 ? -1 : 0;
 }
 
+/* The requests and transfers for a stream, in small pieces or in whole frames */
+static void plan(int small) {
+    /* IQP_FMT_PH8X2: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
+     * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
+    const int four = !small && (R.flags & IQP_F_FOUR) && R.antennas == RADIO_ALL, raw = four || ((R.flags & IQP_F_COMBINE) && R.antennas == RADIO_ALL);
+    const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
+    R.urbs = small ? SMALL_URBS : URBS;
+    /* one packet more than a frame: the zero-length packet the radio ends every frame with then completes the frame's own
+     * transfer, not an empty one of its own (measured: half of all reaps were empty) */
+    R.urb = small ? IQP_SMALL_URB : four ? RADIO_FRAME_MAX : (raw ? RADIO_FRAME_2 : RADIO_FRAME) + 1024u;
+    R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { small ? SMALL_CHUNK : CHUNK, (uint32_t)R.antennas,
+        small ? IQP_SMALL_N : four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u : RADIO_FRAME - hdr,
+        (small ? R.flags : R.flags & ~IQP_F_CP_OFFLOAD) | IQP_F_KEEP } };
+    __atomic_store_n(&R.small, small, __ATOMIC_RELEASE);
+}
+
 static void *reader(void *arg) {
     (void)arg;
     struct sched_param sp = { .sched_priority = RADIO_PRIO };
@@ -686,6 +680,13 @@ static void *reader(void *arg) {
         queue_stop();
         if (r == 0) break;
         if (R.st.frames - before > 500) tries = 0;
+        /* never a picture's worth from CP: the goggles combine the antennas. What worked and broke off is another matter */
+        if (R.small && !__atomic_load_n(&R.stop, __ATOMIC_ACQUIRE) && (R.refused || (tries && R.st.frames < 500))) {
+            fprintf(stderr, "radio: its second core %s, whole frames from now on\n", R.refused ? "does not answer" : "sends nothing");
+            __atomic_store_n(&R.direct, NULL, __ATOMIC_RELEASE);
+            plan(0);
+            tries = 0;
+        }
         const int over = __atomic_load_n(&R.stop, __ATOMIC_ACQUIRE) || tries >= 3;
         pthread_mutex_lock(&R.mu);
         if (over) R.st.failed = 1;
@@ -706,21 +707,11 @@ static void *reader(void *arg) {
 }
 
 void radio_direct(void (*take)(radio_frame_t *)) { __atomic_store_n(&R.direct, take, __ATOMIC_RELEASE); }
-int radio_small(void) { return R.small; }
+int radio_small(void) { return __atomic_load_n(&R.small, __ATOMIC_ACQUIRE); }
 
 int radio_start(int antennas, uint32_t flags) {
-    /* IQP_FMT_PH8X2, IQP_FMT_IQ8_MRC4: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
-     * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
-    const int cp = (flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
-    const int four = !cp && (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
-    const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
-    /* one packet more than a frame: the zero-length packet the radio ends every frame with then completes the frame's own
-     * transfer, not an empty one of its own (measured: half of all reaps were empty) */
-    R.small = cp && (flags & IQP_F_SMALL); R.urbs = R.small ? SMALL_URBS : URBS;
-    R.urb = R.small ? IQP_SMALL_URB : four ? RADIO_FRAME_MAX : (raw || cp ? RADIO_FRAME_2 : RADIO_FRAME) + 1024u;
-    R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { R.small ? SMALL_CHUNK : CHUNK, (uint32_t)antennas,
-        R.small ? IQP_SMALL_N : four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : cp ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
-        raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u : RADIO_FRAME - hdr, flags | IQP_F_KEEP } };
+    R.antennas = antennas; R.flags = flags; R.refused = 0;
+    plan((flags & IQP_F_CP_OFFLOAD) && (flags & IQP_F_FOUR) && antennas == RADIO_ALL);
     __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.carry = 0;
     R.gain_in = R.gain_now;
     memset(&R.st, 0, sizeof R.st);
@@ -728,10 +719,10 @@ int radio_start(int antennas, uint32_t flags) {
     if (R.small && !R.sbuf[0]) {
         for (int i = 0; i < SMALL_URBS; i++) {
             void *m = mmap(NULL, IQP_SMALL_URB, PROT_READ | PROT_WRITE, MAP_SHARED, R.fd, 0);
-            if (m == MAP_FAILED) { fprintf(stderr, "radio: no memory for its transfers\n"); return -1; }
+            if (m == MAP_FAILED) { fprintf(stderr, "radio: no memory for small pieces, whole frames instead\n"); plan(0); break; }
             R.sbuf[i] = m;
         }
-        twins_find();
+        if (R.small) twins_find();
     }
     if (pthread_create(&R.th, NULL, reader, NULL) != 0) return -1;
     R.running = 1;

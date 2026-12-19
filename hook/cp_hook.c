@@ -10,6 +10,8 @@
 #include "cp_offload.h"
 #include "cp_mrc4.h"
 #include "../view/fastgain.h"
+#define HB_FN static inline __attribute__((unused))
+#include "../view/headband.h"
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -74,7 +76,7 @@ static __attribute__((noinline)) void cp_stream(void)
     cp_stream_t *const m = (cp_stream_t *)(uintptr_t)CP_STREAM_ADDR;
     const uint32_t base = m->base, len = m->len, ptr = m->ptr, dc = m->dc;
     const uint32_t stride = (m->flags & CP_FLG_STRIDE4) ? 4u : 2u, step = 4u * stride, need = IQP_SMALL_N * step;
-    uint32_t off = m->off, k = 0u, lost = 0u, up = 0u;
+    uint32_t off = m->off, k = 0u, lost = 0u, up = 0u, pos = 0u, fresh = 0u;
     for (;;) {
         uint32_t have;
         for (;;) {
@@ -95,12 +97,20 @@ static __attribute__((noinline)) void cp_stream(void)
         uint8_t *const dst = (uint8_t *)(uintptr_t)(CP_OUT_ADDR + s * IQP_SMALL_BYTES + sizeof(struct iqp_frame_hdr) + IQP_IQ8_MRC4_PRELUDE);
         uint32_t full = 0u, looked = 0u, full2 = 0u, looked2 = 0u, one = (len - off) / step;
         if (one > IQP_SMALL_N) one = IQP_SMALL_N;
+        pos += lost;
+        const uint32_t changes = m->fresh;
+        __asm__ volatile("dmb sy" ::: "memory");
+        hb_marks_t mark = { m->look_from, m->look_to, m->fresh_from, changes != fresh };
+        const uint32_t how = hb_how(&mark, pos, IQP_SMALL_N);
+        if (!mark.fresh) fresh = changes;
+        pos += IQP_SMALL_N;
         cp_mpu_r10_set(1);
-        g_mrc.how = CP_W_SMOOTH;
+        /* a few samples say too little for weights of their own */
+        g_mrc.how = one < 512u ? CP_W_KEEP : how;
         uint32_t pk = cp_mrc4_run(&g_mrc, (const uint32_t *)(uintptr_t)(base + off), one, stride, dc, up, FG_TOP >> 4, dst, &full, &looked);
         if (one < IQP_SMALL_N) {
-            /* the ring's end lies in it; a few samples say too little for weights of their own */
-            if (IQP_SMALL_N - one < 512u) g_mrc.how = CP_W_KEEP;
+            /* the ring's end lies in it */
+            g_mrc.how = IQP_SMALL_N - one < 512u ? CP_W_KEEP : how;
             const uint32_t pk2 = cp_mrc4_run(&g_mrc, (const uint32_t *)(uintptr_t)base, IQP_SMALL_N - one, stride, dc, up, FG_TOP >> 4,
                                              dst + 2u * one, &full2, &looked2);
             if (pk2 > pk) pk = pk2;
@@ -108,7 +118,7 @@ static __attribute__((noinline)) void cp_stream(void)
         cp_mpu_r10_set(0);
         cp_dcache_flush_all();
         cp_piece_t *const p = &m->p[s];
-        p->peak = pk; p->full = full + full2; p->looked = looked + looked2; p->up = up; p->lost = lost;
+        p->peak = pk; p->full = full + full2; p->looked = looked + looked2; p->up = up; p->lost = lost; p->how = how;
         for (int a = 0; a < 4; a++) p->ant_p[a] = (uint32_t)g_mrc.p[a];
         lost = 0u;
         up = cp_up(pk >> 4);
@@ -155,26 +165,6 @@ void cp_hook_idle(void)
                     cp_mrc4_reset(&g_mrc);
                 } else if (op == CP_OP_STREAM) {
                     cp_stream();
-                } else if (op == CP_OP_MRC4_IQ8) {
-                    const uint32_t *src = (const uint32_t *)(uintptr_t)c->src_addr;
-                    uint8_t *dst        = (uint8_t *)(uintptr_t)c->dst_addr;
-                    const uint32_t ns   = c->n_samps;
-                    const uint32_t flg  = c->flags;
-                    const uint32_t stride = (flg & CP_FLG_STRIDE4) ? 4u : 2u;
-                    if (src && dst && ns > 0u) {
-                        cp_mpu_r10_set(1);
-                        uint32_t full = 0u, looked = 0u;
-                        g_mrc.how = CP_FLG_HOW_OF(flg);
-                        const uint32_t pk = cp_mrc4_run(&g_mrc, src, ns, stride, c->dc, CP_FLG_UP_OF(flg),
-                                                        FG_TOP >> 4, dst, &full, &looked);
-                        cp_mpu_r10_set(0);
-                        /* Clean dirty Write-Back dst lines to LK SRAM + invalidate R10 for next frame */
-                        cp_dcache_flush_all();
-                        c->out_peak   = pk;
-                        c->out_full   = full;
-                        c->out_looked = looked;
-                        for (int a = 0; a < 4; a++) c->ant_p[a] = (uint32_t)g_mrc.p[a];
-                    }
                 }
                 c->last_cycles = REG32(DWT_CYCCNT) - t0;
                 c->cp_heartbeat++;

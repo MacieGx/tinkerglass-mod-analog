@@ -57,7 +57,8 @@ void radio_done(void);
 /* From now on every frame goes to `take` in the radio's own thread, as soon as it is there and without a copy; it is valid until
  * `take` returns. NULL when the stream has ended. One thread less to wake, 7600 times a second with small pieces */
 void radio_direct(void (*take)(radio_frame_t *));
-int  radio_small(void);                 /* the stream comes in small pieces (IQP_F_SMALL) */
+int  radio_small(void);                 /* the stream comes in small pieces (IQP_F_CP_OFFLOAD); it can stop doing so, then whole frames go to
+                                         * radio_next */
 /* Where the picture's fields are, so that the radio can look at the headband's antennas in the blanking (headband.h):
  * line 0 of one at `at` in the stream `run`, one every `len16` * 16 samples, or HB_NONE, HB_FREE */
 void radio_fields(uint32_t run, uint32_t at, uint32_t len16);

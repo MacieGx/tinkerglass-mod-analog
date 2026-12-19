@@ -31,13 +31,13 @@
 #define PACE_V_MIN   1112               /* what is tried; the panel's own 100 Hz have 1112 */
 #define PACE_V_MAX   1320
 
-#ifndef PACE_AHEAD
 #define PACE_AHEAD   750.0              /* aim: the latest rows are written this long before they are shown. Measured: a field's latest
                                          * rows come 0.5 ms later than the aim is counted from in 0.4 % of the fields, 0.75 ms in 0.06 %
                                          * (2026-12-18, v0.5.0). Since then the rows come sooner, but the radio's few late frames
                                          * do not: 0.1 % in flight, 0.2 to 0.3 % on the bench. With a clock that follows, that is
                                          * how many have rows shown a refresh late. A median row waits about 0.8 ms longer than the latest. Seen blind at 0.75: nothing */
-#endif
+#define PACE_AHEAD_SMALL 400.0          /* with the radio's small pieces (IQP_F_CP_OFFLOAD), whose late ones are fewer: 0.08 % of the fields, by
+                                         * 0.11 ms at most; none at 750, 0.36 % at 300 (bench, strong signal, 2026-12-19) */
 #define PACE_LATE    150.0              /* closer than this, or further than that: set it again */
 #define PACE_FAR     6000.0
 #define PACE_NEAR    2500.0             /* instead of that when a new picture begins: then a blink costs least */
@@ -53,32 +53,25 @@
 #define PACE_LATEST  2500.0
 #define PACE_SKEW_MAX 200e-6            /* no two crystals differ by more */
 #define PACE_SKEW    18e-6              /* of the one pair of goggles measured: a start for others */
-#ifndef PACE_TRIM
 #define PACE_TRIM    ((double)TG_CLOCK_MOST_PPM)        /* ppm: how far the clock may be moved to follow */
-#endif
 #define PACE_FIT     20.0               /* ppm: a timing may be this far from the camera, the clock does the rest. Within that there
                                          * is always one whose rows take the camera's time to 0.1 ms over the picture */
-#define PACE_PULL    0.3                /* ppm for a us off the aim: back in 3.3 s, a start 0.7 ms late settles in ~13 s (simulated) */
+#define PACE_PULL    0.3                /* ppm for a us off the aim: back in 3.3 s. Only within PACE_SOFT */
 #define PACE_LEARN   0.0025             /* the same a second, kept: what the camera's rate and the skew were measured wrong by */
 #define PACE_CLOSE   100.0              /* us from the aim: no more than that is learnt from */
-#ifndef PACE_STEP
 #define PACE_STEP    10.0               /* ppm a refresh: the clock is not moved faster (100 at once were seen to do no harm, 2026-12-14) */
-#endif
-#ifndef PACE_SOFT
 #define PACE_SOFT    120.0              /* us from the aim: within, PACE_PULL; beyond, PACE_HASTE more for every us */
-#endif
 #define PACE_HASTE   2.0
 #define PACE_FEW     12                 /* fields of the look before the panel is set, where the clock makes up for what it is off by */
 #define PACE_GAP     60.0               /* looks, 30 s */
-#ifndef PACE_GAP0
 #define PACE_GAP0    90.0               /* us, measured with small pieces: a start */
-#endif
 
 typedef struct {
     int h, v;                           /* the panel's timing */
     int rows, y0;                       /* the picture's rows, and where on the panel the first one lies */
     double vsync;                       /* a recent one; 0: none yet */
     double field;                       /* samples in one of the camera's fields, in us of the radio's clock; 0: not known */
+    double aim;                         /* PACE_AHEAD, or PACE_AHEAD_SMALL */
     double warm;                        /* how much longer they will get, as a part of it */
     double skew;                        /* the panel's clock against the radio's */
     double least[PACE_FIELDS]; int n;   /* per field, see pace_rows */
@@ -103,7 +96,7 @@ static inline double pace_in(const pace_t *p) { return (pace_pal(p) ? 288 * 64.0
 static inline double pace_row(const pace_t *p) { return p->h / PACE_PIXELS; }
 static inline double pace_period(const pace_t *p) { return (double)p->h * p->v / PACE_PIXELS / (1 + p->clock * 1e-6); }
 
-static inline void pace_init(pace_t *p, double skew) { memset(p, 0, sizeof *p); p->h = PACE_H; p->v = PACE_V; p->rows = PACE_ROWS; p->skew = skew; p->gap = PACE_GAP0; }
+static inline void pace_init(pace_t *p, double skew) { memset(p, 0, sizeof *p); p->h = PACE_H; p->v = PACE_V; p->rows = PACE_ROWS; p->skew = skew; p->gap = PACE_GAP0; p->aim = PACE_AHEAD; }
 static inline void pace_window(pace_t *p, int y0, int rows) { p->y0 = y0; p->rows = rows; }
 
 /* The panel's vertical sync was seen: single wake-ups come late, the rhythm does not change */
@@ -123,7 +116,7 @@ static inline double pace_wait(const pace_t *p, int row0, double t) {
 
 /* The same around the aim, so that "just missed" is a little too late and not nearly a period too early */
 static inline double pace_off(const pace_t *p, double wait) {
-    const double T = pace_period(p), x = wait - PACE_AHEAD;
+    const double T = pace_period(p), x = wait - p->aim;
     return x > T * 0.6 ? x - T : x;
 }
 
@@ -159,7 +152,7 @@ static inline double pace_pull(double e) {
 static inline void pace_follow(pace_t *p) {
     if (!p->lock || !p->set || p->field <= 0) return;
     p->gap += (p->middle - p->ahead - p->gap) / PACE_GAP;
-    const double e = p->middle - p->gap - PACE_AHEAD, fit = pace_fit(p);
+    const double e = p->middle - p->gap - p->aim, fit = pace_fit(p);
     /* far from the aim it is on its way there: what would be learnt then holds it on the other side for a minute (seen) */
     const double near = e > PACE_CLOSE ? PACE_CLOSE : e < -PACE_CLOSE ? -PACE_CLOSE : e;
     const double learnt = p->learnt + PACE_LEARN * near * PACE_FIELDS * p->field * 1e-6, trim = fit + learnt + pace_pull(e);
@@ -216,9 +209,9 @@ static inline void pace_end(pace_t *p) {
         p->least[k] = x;
     }
     /* the third lowest: a single field held up by the goggles' other work is no reason */
-    if (!p->set) { p->at = PACE_AHEAD - p->least[2]; p->due = 1; return; }
-    p->ahead = p->least[2] + PACE_AHEAD;
-    p->middle = p->least[PACE_FIELDS / 2] + PACE_AHEAD;
+    if (!p->set) { p->at = p->aim - p->least[2]; p->due = 1; return; }
+    p->ahead = p->least[2] + p->aim;
+    p->middle = p->least[PACE_FIELDS / 2] + p->aim;
     pace_follow(p);
     /* a camera that was switched off and on begins its fields at another moment; after a fade it does not */
     const int moved = !p->sets && p->looks < PACE_FIRST && fabs(p->ahead - p->before) > PACE_MOVED;
@@ -241,7 +234,7 @@ static inline void pace_started(pace_t *p, double missed) {
 static inline void pace_set(pace_t *p) {
     p->h = p->h1; p->v = p->v1;
     p->vsync = 0;
-    if (p->lock) { const double trim = pace_fit(p) + p->learnt; p->trim = trim > PACE_TRIM ? PACE_TRIM : trim < -PACE_TRIM ? -PACE_TRIM : trim; }
+    if (p->lock) p->trim = pace_bound(pace_fit(p) + p->learnt);
     p->set = 1; p->sets++;
     p->off_by = p->moved = p->half = 0;
     p->due = p->bad = p->n = p->looks = 0;
