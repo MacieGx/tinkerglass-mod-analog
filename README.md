@@ -158,8 +158,9 @@ and without the empty packet that ends a transfer. So eight pieces run into one 
 [view/radio.c](view/radio.c) does not wait for: it sees each piece's last word arrive in the transfer's memory. The kernel maps
 that memory uncached, so it is read through a second, cached mapping, found once at the start by signing the pages and looking for
 the signatures in the RAM the kernel does not call reserved ([view/ram_free.h](view/ram_free.h)); where `/dev/mem` refuses,
-through the slow one. The piece is cleaned in the thread that received it. The radio's core sleeps once a field, in the vertical
-blanking: it has to, or the radio restarts, and there no line waits for it.
+through the slow one. The piece is cleaned in the thread that received it. The radio's core sleeps at
+nearly every tick of its clock, between two pieces: the radio's other tasks need that time, or it goes down. A piece waits
+under 0.04 ms for it (simulated).
 
 Measured on a G3 at 20 MHz, all four antennas, a picture on the bench (2026-12-19; the CPU at another time than in older tables):
 
