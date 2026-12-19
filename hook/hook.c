@@ -1337,29 +1337,21 @@ COLD static void sm_stop(uint32_t base)
     pk_ring_stop(base);
 }
 
-/* The other tasks need the core now and then, or the radio restarts. A sleep lasts until the next tick, up to 1 ms, and what waits
- * meanwhile is late: so it lies in the vertical blanking, from when the last line drawn is out to before the first one of the
- * next field is in. `pos`: the writer's place in the stream */
-#define SM_FROM   2316u             /* samples after line 0: the last line drawn ended 1.5 lines (PAL; NTSC 2.5) before it, and its piece is out
-                                     * 3716 later (2016 until the piece is full, 1700 for combining and sending) */
-#define SM_UPTO   3900u             /* awake so long before the first line drawn: 0.15 ms to wake, 0.1 for the pieces that wait */
-#define SM_LOOK   300u              /* before a look: to wake */
-COLD static void sm_nap(uint32_t now, uint32_t pos)
+/* The radio's other tasks need a few percent of the core, all the time: with less its second core is declared dead, a lock times
+ * out or the watchdog bites (its UART, 2026-12-19: 99 to 100 % load, down after 10 to 100 s). A sleep lasts until the next tick.
+ * So it is taken when that tick comes before the next piece is ready, or so little later that nobody sees it. A tick is 7.6
+ * pieces long: that is nearly every tick, whatever the picture's timing */
+#define SM_READY  2000u             /* samples after a piece's last one. CP has it ready after about 1400; 99 % of the pieces wait under 35 us
+                                     * for the sleep and the others get 8 % of the core, against 3 % with 1000 (simulated) */
+COLD static void sm_nap(uint32_t now, uint32_t ahead)
 {
-    const uint32_t cpt = g_pk_gw.cpt, since = now - g_pk_nap;
-    if (since < 12u * cpt) return;
-    const uint32_t left = pk_tick_left(now, cpt);
-    if (g_hb.len16 != HB_NONE && g_hb.len16 != HB_HOME && g_hb.len16 != HB_FREE && since < 100u * cpt) {
-        const int32_t len = (int32_t)(g_hb.len16 << 4);
-        int32_t d = (int32_t)(pos - g_hb.at) % len;
-        if (d < 0) d += len;
-        /* PAL's fields are 20 ticks long: where a tick lies in one it stays. So the place for the sleep is longer there than a tick
-         * (23 lines of 983 samples), and there is always one in it; in NTSC's it moves, and fits in most fields */
-        const uint32_t first = len > 290000 ? 23u * 983u : 20u * 976u, sleep = left / (cpt / 15360u);
-        if (!left || (uint32_t)d < SM_FROM || (uint32_t)d + sleep + SM_UPTO > first) return;
-        /* and not past the look's time */
-        if (g_hb.armed && (int32_t)(g_hb.due + g_hb.room - now) < (int32_t)(left + SM_LOOK * (cpt / 15360u))) return;
-    } else if (since < 17u * cpt) return;
+    const uint32_t cpt = g_pk_gw.cpt, tick = XTASK_GET_TICK();
+    if (tick != g_pk_tickn) { g_pk_tick = now; g_pk_tickn = tick; }     /* it came just now, or while a piece was sent: never too early */
+    if (now - g_pk_nap < 20u * cpt) {
+        const uint32_t left = pk_tick_left(now, cpt);
+        if (!left || ahead + left / (cpt / 15360u) > IQP_SMALL_N + SM_READY) return;
+        if (g_hb.armed && (int32_t)(g_hb.due - now) < (int32_t)left) return;        /* the look first */
+    }
     pk_nap();
 }
 
@@ -1431,12 +1423,11 @@ COLD static void run_iq_stream_small(void *dev, uint32_t a0, uint32_t a1, uint32
             if (now - w0 > (g_sm_pkt[k % CP_STREAM_SLOTS].w[15] ? 250u : 40u) * g_pk_gw.cpt) { ok = 0; break; }
             if (wr >= PK_RING_LEN) continue;
             if (now - g_pk_gw.t >= g_pk_gw.cpt / 8u) pk_gap_watch(wr, now);
-            const uint32_t pos = g_hb.pos + pk_ahead(g_sm_end, wr) / step;
+            const uint32_t ahead = pk_ahead(g_sm_end, wr) / step, pos = g_hb.pos + ahead;
             if (g_pk_gw.open || g_pk_gw.pend_ms) g_hb.armed = 0u;       /* a pause: the look would come at the wrong place */
             else if (!g_hb.armed) hb_arm(base, pos, now, g_pk_gw.cpt);
-            /* the look first: the sleep can go past its place in the blanking */
             if (g_hb.armed && (int32_t)(now - g_hb.due) >= 0) { hb_take(now); continue; }
-            sm_nap(now, pos);
+            sm_nap(now, ahead);
         }
         struct pkt_raw *const d = &g_sm_pkt[k % CP_STREAM_SLOTS];
         if (!ok || d->w[15]) { ok = 0; break; }
