@@ -29,6 +29,6 @@
 #define TG_CLOCK_MEM "/dev/mem"
 #define TG_CLOCK_VERSION 32
 #define TG_CLOCK_FIXED "dji,no-change-rate"
-#define TG_CLOCK_MOST_PPM 100
+#define TG_CLOCK_MOST_PPM 250
 
 #endif /* TG_ANALOG_CONTRACT_H */

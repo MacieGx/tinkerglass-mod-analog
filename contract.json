@@ -36,6 +36,6 @@
     "mem": "/dev/mem",
     "version": 32,
     "fixed": "dji,no-change-rate",
-    "most_ppm": 100
+    "most_ppm": 250
   }
 }
