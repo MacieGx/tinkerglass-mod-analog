@@ -338,6 +338,16 @@ int main(void) {
         for (int i = 0; i < 1800; i++) { p.now = small_scatter() * -1 + (i % 5 ? 85 : -415); pace_end(&p); p.clock = pace_clock(&p); }
         CHECK(p.set && p.sets == 1 && !p.off && !p.bad, "aim %.0f, a fifth of the fields 0.5 ms late: set %d times, off %d", p.aim, p.sets, p.off);
     }
+    for (int small = 0; small < 2; small++) {   /* no clock to make up for it: rows that stay 0.1 ms late are a reason */
+        pace_t p;
+        pace_init(&p, 18e-6);
+        pace_aim(&p, small); p.field = NTSC;
+        pace_timing(&p, &p.h1, &p.v1);
+        pace_set(&p);
+        p.vsync = 1e6;
+        for (int i = 0; i < PACE_FIELDS * PACE_LOOKS; i++) { p.now = -100 - p.aim; pace_end(&p); }
+        CHECK(!p.set, "no clock, small %d: rows 0.1 ms late are left so, %d looks out of bounds", small, p.bad);
+    }
     g_lock = g_real = g_cold = 0;
     g_win_y0 = 0; g_win_rows = PACE_ROWS;
     if (g_fails) printf("%d failed\n", g_fails); else printf("ok\n");

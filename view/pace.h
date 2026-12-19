@@ -97,8 +97,9 @@ static inline double pace_in(const pace_t *p) { return (pace_pal(p) ? 288 * 64.0
 static inline double pace_row(const pace_t *p) { return p->h / PACE_PIXELS; }
 static inline double pace_period(const pace_t *p) { return (double)p->h * p->v / PACE_PIXELS / (1 + p->clock * 1e-6); }
 
-/* small: the rows come with the radio's small pieces */
-static inline void pace_aim(pace_t *p, int small) { p->aim = small ? PACE_AHEAD_SMALL : PACE_AHEAD; p->gap = small ? PACE_GAP0_SMALL : PACE_GAP0; }
+/* small: the rows come with the radio's small pieces. Only for a clock that follows (set `lock` first): without one the rows drift
+ * ahead anyway, and with so near an aim PACE_LATE would let them stay late */
+static inline void pace_aim(pace_t *p, int small) { small = small && p->lock; p->aim = small ? PACE_AHEAD_SMALL : PACE_AHEAD; p->gap = small ? PACE_GAP0_SMALL : PACE_GAP0; }
 static inline void pace_init(pace_t *p, double skew) { memset(p, 0, sizeof *p); p->h = PACE_H; p->v = PACE_V; p->rows = PACE_ROWS; p->skew = skew; pace_aim(p, 0); }
 static inline void pace_window(pace_t *p, int y0, int rows) { p->y0 = y0; p->rows = rows; }
 
