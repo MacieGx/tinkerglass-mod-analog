@@ -44,6 +44,8 @@ static struct {
     uint8_t *buf;
     int small, urbs;                    /* IQP_F_SMALL; the transfers in use */
     uint8_t *sbuf[SMALL_URBS];          /* theirs then: the kernel's own memory, so that a piece is seen before its transfer ends */
+    const uint8_t *twin[SMALL_URBS];    /* the same memory, cached (twins_find); NULL: not found */
+    void (*direct)(radio_frame_t *);    /* atomic */
     unsigned piece;                     /* the next one in the transfer `head` */
     uint64_t beat;                      /* ns: when the last one came */
 
@@ -206,7 +208,10 @@ int radio_ready(void) {
 }
 
 static void release(void) {
-    for (int i = 0; i < SMALL_URBS; i++) if (R.sbuf[i]) { munmap(R.sbuf[i], IQP_SMALL_URB); R.sbuf[i] = NULL; }
+    for (int i = 0; i < SMALL_URBS; i++) {
+        if (R.twin[i]) { munmap((void *)(uintptr_t)R.twin[i], IQP_SMALL_URB); R.twin[i] = NULL; }
+        if (R.sbuf[i]) { munmap(R.sbuf[i], IQP_SMALL_URB); R.sbuf[i] = NULL; }
+    }
     close(R.fd); R.fd = -1;             /* first: the kernel may still receive into buf */
     free(R.buf); free(R.ring);
     R.buf = NULL; R.ring = NULL;
@@ -336,16 +341,103 @@ static void copy_uncached(uint8_t *d, const uint8_t *s, unsigned n) {
     memcpy(d, s, n);
 }
 
+/* ---- the transfers' memory a second time ----
+ * The kernel maps it for us without the cache, because the USB controller writes past it: reading 4 KiB takes 22 us. The same pages
+ * through /dev/mem are cached: 3 us, the lines thrown out before every read (measured 2026-12-19, 0 stale words). Only ever read.
+ * Where they are nobody tells: each is signed, and the signatures are looked for in the RAM the kernel hands out, never in
+ * what /proc/iomem has as reserved. A kernel that does not allow it (STRICT_DEVMEM) leaves the slow way. */
+#define PAGE 4096u
+#define TWIN_PAGES (SMALL_URBS * IQP_SMALL_URB / PAGE)
+static void lines_drop(const uint8_t *p, unsigned n) {
+#ifdef __aarch64__
+    for (unsigned i = 0; i < n; i += 64) __asm__ volatile("dc civac, %0" :: "r"(p + i) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)p; (void)n;
+#endif
+}
+
+/* The kernel's own RAM without its reserved parts: pairs of begin and end */
+static int ram_free(uint64_t r[][2], int most) {
+    FILE *f = fopen("/proc/iomem", "r");
+    if (!f) return 0;
+    char l[200];
+    int n = 0, in = 0;
+    uint64_t at = 0, end = 0;
+    while (fgets(l, sizeof l, f)) {
+        unsigned long long a, b;
+        char name[120];
+        const int deep = l[0] != ' ' ? 0 : l[2] != ' ' ? 1 : 2;
+        if (deep > 1 || sscanf(l, " %llx-%llx : %119[^\n]", &a, &b, name) != 3) continue;
+        if (!deep) {
+            if (in && at < end && n < most) { r[n][0] = at; r[n++][1] = end; }
+            in = !strcmp(name, "System RAM");
+            at = a; end = b + 1;
+        } else if (in) {
+            if (at < a && n < most) { r[n][0] = at; r[n++][1] = a; }
+            if (b + 1 > at) at = b + 1;
+        }
+    }
+    if (in && at < end && n < most) { r[n][0] = at; r[n++][1] = end; }
+    fclose(f);
+    return n;
+}
+
+static void twins_find(void) {
+    static uint64_t at[TWIN_PAGES];
+    uint64_t r[48][2];
+    const uint64_t t0 = now_us();
+    const int n = ram_free(r, 48), m = open("/dev/mem", O_RDONLY | O_CLOEXEC);
+    unsigned found = 0, twins = 0;
+    if (m < 0 || !n) { if (m >= 0) close(m); fprintf(stderr, "radio: its transfers are read past the cache\n"); return; }
+    memset(at, 0, sizeof at);
+    uint64_t key = (t0 ^ (uint64_t)getpid() << 40) * 0x9e3779b97f4a7c15ull;
+    key ^= key >> 29; key *= 0xbf58476d1ce4e5b9ull; key &= ~(uint64_t)0xffff;
+    for (unsigned i = 0; i < TWIN_PAGES; i++) {
+        volatile uint64_t *w = (volatile uint64_t *)(void *)(R.sbuf[i * PAGE / IQP_SMALL_URB] + i * PAGE % IQP_SMALL_URB);
+        w[0] = key | i; w[1] = ~key ^ (uint64_t)i * 0x100000001b3ull;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int k = 0; k < n && found < TWIN_PAGES; k++) {
+        /* the large pieces only: the small ones between the reservations are not where 32 KiB come from */
+        if (r[k][0] < 0x100000u || r[k][1] - r[k][0] < 0x100000u) continue;
+        const uint64_t end = r[k][1] & ~(uint64_t)(PAGE - 1);
+        for (uint64_t a = (r[k][0] + PAGE - 1) & ~(uint64_t)(PAGE - 1); a < end && found < TWIN_PAGES; a += 4u << 20) {
+            const size_t len = end - a < (4u << 20) ? (size_t)(end - a) : 4u << 20;
+            const uint8_t *p = mmap(NULL, len, PROT_READ, MAP_SHARED, m, (off_t)a);
+            if (p == MAP_FAILED) { found = 0; k = n; break; }
+            for (size_t o = 0; o < len; o += PAGE) {
+                lines_drop(p + o, 64);
+                const volatile uint64_t *w = (const volatile uint64_t *)(const void *)(p + o);
+                const uint64_t x = w[0] ^ key;
+                if (x >= TWIN_PAGES || at[x] || w[1] != (~key ^ x * 0x100000001b3ull)) continue;
+                at[x] = a + o; found++;
+            }
+            munmap((void *)(uintptr_t)p, len);
+        }
+    }
+    for (unsigned i = 0; i < SMALL_URBS; i++) {
+        const uint64_t *q = at + i * (IQP_SMALL_URB / PAGE);
+        int whole = q[0] != 0;
+        for (unsigned j = 1; j < IQP_SMALL_URB / PAGE; j++) whole &= q[j] == q[0] + j * PAGE;
+        if (!whole) continue;
+        void *p = mmap(NULL, IQP_SMALL_URB, PROT_READ, MAP_SHARED, m, (off_t)q[0]);
+        if (p != MAP_FAILED) { R.twin[i] = p; twins++; }
+    }
+    close(m);
+    fprintf(stderr, "radio: %u of %u transfers are read through the cache, found in %.0f ms\n", twins, SMALL_URBS, (double)(now_us() - t0) / 1e3);
+}
+
 /* The next piece, as soon as its last word is in memory; its transfer goes on. The thread sleeps until just before it is due.
  * `beat` keeps the radio's rhythm: a late wake-up does not move the next one. */
 #define PIECE_NS (IQP_SMALL_N * 1000000000ull / RADIO_RATE)
-static int take_piece(uint8_t *to) {
-    if (R.have) { R.have = 0; if (submit_in((R.head + (unsigned)R.urbs - 1) % (unsigned)R.urbs) < 0) return -1; }
+static const uint8_t *piece_wait(void) {
+    if (R.have) { R.have = 0; if (submit_in((R.head + (unsigned)R.urbs - 1) % (unsigned)R.urbs) < 0) return NULL; }
     uint8_t *const p = R.sbuf[R.head] + R.piece * IQP_SMALL_BYTES;
     const uint64_t t0 = now_ns(), due = R.beat + PIECE_NS;
     int looked = 0;
     for (uint64_t t = t0; !*piece_mark(p); t = now_ns()) {
-        if (t - t0 > 1000000000ull) return -1;
+        if (t - t0 > 1000000000ull) return NULL;
         const int far = due > t + 15000u;
         const uint64_t w = far ? due - 5000u : t - t0 > 3000000u ? t + 200000u : t + 15000u;
         looked |= !far;
@@ -355,7 +447,11 @@ static int take_piece(uint8_t *to) {
     const uint64_t t = now_ns();
     R.beat = looked || t < due || t > due + 2000000u ? t : due - 1000u;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    copy_uncached(to, p, IQP_SMALL_BYTES);
+    return p;
+}
+
+/* The piece is used; its transfer goes back to the radio with its last one */
+static int piece_done(void) {
     if (++R.piece < IQP_SMALL_URB / IQP_SMALL_BYTES) return 0;
     R.piece = 0;
     struct usbdevfs_urb *u;
@@ -371,8 +467,18 @@ static int take_frame(unsigned bytes) {
     pthread_mutex_lock(&R.mu);
     const int full = R.wr - R.rd >= RING;
     pthread_mutex_unlock(&R.mu);
-    radio_frame_t *f = full ? &spare : &R.ring[R.wr % RING];
-    if ((R.small ? take_piece(f->u.bytes) : read_exact(f->u.bytes, bytes)) < 0) return -1;
+    void (*const take)(radio_frame_t *) = __atomic_load_n(&R.direct, __ATOMIC_ACQUIRE);
+    radio_frame_t *f = full || take ? &spare : &R.ring[R.wr % RING];
+    f->body = f->u.bytes + sizeof f->u.h;
+    if (R.small) {
+        const uint8_t *const p = piece_wait(), *const c = R.twin[R.head] ? R.twin[R.head] + R.piece * IQP_SMALL_BYTES : NULL;
+        if (!p) return -1;
+        if (c) {
+            lines_drop(c, IQP_SMALL_BYTES);
+            memcpy(f->u.bytes, c, take ? sizeof f->u.h : IQP_SMALL_BYTES);
+            if (take) f->body = c + sizeof f->u.h;
+        } else copy_uncached(f->u.bytes, p, IQP_SMALL_BYTES);
+    } else if (read_exact(f->u.bytes, bytes) < 0) return -1;
     if (f->u.h.magic != IQP_MAGIC || f->u.h.n + sizeof f->u.h > bytes) return -1;
     if (R.epoch_wait && --R.epoch_wait == 0) { R.epoch++; R.gain_in = R.gain_now; }
     f->led = (R.first.a[3] & IQP_F_FAST_GAIN) && f->u.h.shift >= IQP_GAIN_LEAST;
@@ -384,14 +490,16 @@ static int take_frame(unsigned bytes) {
     R.pos += f->u.h.lost;
     f->pos = R.pos; f->run = R.run;
     R.pos += f->u.h.n;
-    if (full) R.carry += f->u.h.n + f->u.h.lost;
+    if (full && !take) R.carry += f->u.h.n + f->u.h.lost;
     else { f->u.h.lost += R.carry; R.carry = 0; f->t_us = now_us(); }
     pthread_mutex_lock(&R.mu);
     R.st.frames++;
-    if (full) R.st.overruns++;
+    if (take) { }
+    else if (full) R.st.overruns++;
     else { R.wr++; pthread_cond_signal(&R.cv); }
     pthread_mutex_unlock(&R.mu);
-    return 0;
+    if (take) take(f);
+    return R.small ? piece_done() : 0;
 }
 
 /* One request's answer: a header, its frames, the hook's statistics. With `next`, that request
@@ -539,11 +647,6 @@ void radio_gain_again(int db) {
 }
 
 static int stream(void) {
-    if (R.small) for (int i = 0; i < SMALL_URBS; i++) if (!R.sbuf[i]) {
-        void *m = mmap(NULL, IQP_SMALL_URB, PROT_READ | PROT_WRITE, MAP_SHARED, R.fd, 0);
-        if (m == MAP_FAILED) { fprintf(stderr, "radio: no memory for its transfers\n"); return -1; }
-        R.sbuf[i] = m;
-    }
     R.piece = 0; R.beat = 0;
     R.head = R.off = R.len = 0; R.pos = 0; R.run++; R.have = R.queued = R.out_busy = 0;
     for (unsigned i = 0; i < (unsigned)R.urbs; i++) if (submit_in(i) < 0) return -1;
@@ -597,8 +700,13 @@ static void *reader(void *arg) {
     pthread_mutex_lock(&R.mu);
     pthread_cond_signal(&R.cv);
     pthread_mutex_unlock(&R.mu);
+    void (*const take)(radio_frame_t *) = __atomic_load_n(&R.direct, __ATOMIC_ACQUIRE);
+    if (take) take(NULL);
     return NULL;
 }
+
+void radio_direct(void (*take)(radio_frame_t *)) { __atomic_store_n(&R.direct, take, __ATOMIC_RELEASE); }
+int radio_small(void) { return R.small; }
 
 int radio_start(int antennas, uint32_t flags) {
     /* IQP_FMT_PH8X2, IQP_FMT_IQ8_MRC4: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
@@ -617,6 +725,14 @@ int radio_start(int antennas, uint32_t flags) {
     R.gain_in = R.gain_now;
     memset(&R.st, 0, sizeof R.st);
     R.good_us = now_us();
+    if (R.small && !R.sbuf[0]) {
+        for (int i = 0; i < SMALL_URBS; i++) {
+            void *m = mmap(NULL, IQP_SMALL_URB, PROT_READ | PROT_WRITE, MAP_SHARED, R.fd, 0);
+            if (m == MAP_FAILED) { fprintf(stderr, "radio: no memory for its transfers\n"); return -1; }
+            R.sbuf[i] = m;
+        }
+        twins_find();
+    }
     if (pthread_create(&R.th, NULL, reader, NULL) != 0) return -1;
     R.running = 1;
     return 0;

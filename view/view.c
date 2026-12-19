@@ -591,7 +591,7 @@ static void clean(const radio_frame_t *r) {
     static uint32_t lost;
     lost += r->u.h.lost;
     if (!r->u.h.n) return;
-    const uint8_t *src = r->u.bytes + sizeof r->u.h;
+    const uint8_t *src = r->body;
     block_t *b = &C.b[C.wr % BLOCKS];
     b->n = r->u.h.n; b->ant = (int)IQP_FMT_ANT(r->u.h.fmt); b->lost = lost; b->epoch = r->gain_epoch; b->ideal = skew_ideal(&g_skew);
     b->gain = r->gain; b->led = r->led; b->pos = r->pos; b->run = r->run;
@@ -762,6 +762,7 @@ static int replay(FILE *fp, radio_frame_t *r) {
         rewind(fp);
         if (fread(&r->u.h, sizeof r->u.h, 1, fp) != 1) return -1;
     }
+    r->body = r->u.bytes + sizeof r->u.h;
     if (r->u.h.magic != IQP_MAGIC || r->u.h.n + sizeof r->u.h > sizeof r->u.bytes ||
         fread(r->u.bytes + sizeof r->u.h, 1, r->u.h.n, fp) != r->u.h.n) return -1;
     static uint64_t start, samples;
@@ -775,7 +776,7 @@ static int replay(FILE *fp, radio_frame_t *r) {
 
 static uint32_t heard(const radio_frame_t *r) {
     const struct iqp_frame_hdr *h = &r->u.h;
-    const uint8_t *pl = r->u.bytes + sizeof *h;
+    const uint8_t *pl = r->body;
     const uint32_t fmt = h->fmt & IQP_FMT_MASK;
     uint32_t ants = 1u << IQP_FMT_ANT(h->fmt);
     if (fmt == IQP_FMT_IQ8_MRC4) {
@@ -787,6 +788,35 @@ static uint32_t heard(const radio_frame_t *r) {
     if (fmt == IQP_FMT_IQ8X4 || fmt == IQP_FMT_IQ8_MRC4) ants |= 15u;
     else if (fmt == IQP_FMT_PH8X2 && (pl[2] & IQP_PH8X2_PAIR)) ants |= 1u << (pl[0] & 3u);
     return h->peak | (uint32_t)(hud_peak_gain(g_file != NULL, r->gain, g_gain) + 128) << 16 | ants << 24;
+}
+
+static void frame_in(radio_frame_t *r) {
+    pthread_mutex_lock(&C.mu);
+    g_lost += r->u.h.lost;
+    if (r->u.h.n) {
+        const uint32_t pk = r->u.h.peak;
+        g_ant = (int)IQP_FMT_ANT(r->u.h.fmt);
+        g_peak[g_ant] = (int)pk;
+        g_peak_gain[g_ant] = hud_peak_gain(g_file != NULL, r->gain, g_gain);   /* one pair, under C.mu */
+        if (!g_level.n || pk < g_level.min) g_level.min = pk;
+        if (pk > g_level.max) g_level.max = pk;
+        g_level.sum += pk; g_level.n++;
+    }
+    pthread_mutex_unlock(&C.mu);
+    if (r->u.h.n) __atomic_store_n(&g_heard, heard(r), __ATOMIC_RELAXED);
+    clock_frame(r);
+    if (!g_file && g_auto) gain_follow(r);
+    clean(r);
+}
+
+/* The same in the radio's own thread (radio_direct) */
+static void frame_direct(radio_frame_t *r) {
+    if (__atomic_load_n(&C.end, __ATOMIC_RELAXED)) return;
+    if (r) { frame_in(r); return; }
+    pthread_mutex_lock(&C.mu);
+    if (!C.end) C.end = 2;
+    pthread_cond_broadcast(&C.cv);
+    pthread_mutex_unlock(&C.mu);
 }
 
 static void *cleaner(void *arg) {
@@ -801,22 +831,7 @@ static void *cleaner(void *arg) {
             if (g_file || st.failed) end = 2;
             continue;
         }
-        pthread_mutex_lock(&C.mu);
-        g_lost += r->u.h.lost;
-        if (r->u.h.n) {
-            const uint32_t pk = r->u.h.peak;
-            g_ant = (int)IQP_FMT_ANT(r->u.h.fmt);
-            g_peak[g_ant] = (int)pk;
-            g_peak_gain[g_ant] = hud_peak_gain(g_file != NULL, r->gain, g_gain);   /* one pair, under C.mu */
-            if (!g_level.n || pk < g_level.min) g_level.min = pk;
-            if (pk > g_level.max) g_level.max = pk;
-            g_level.sum += pk; g_level.n++;
-        }
-        pthread_mutex_unlock(&C.mu);
-        if (r->u.h.n) __atomic_store_n(&g_heard, heard(r), __ATOMIC_RELAXED);
-        clock_frame(r);
-        if (!g_file && g_auto) gain_follow(r);
-        clean(r);
+        frame_in(r);
         if (!g_file) radio_done();
     }
     pthread_mutex_lock(&C.mu);
@@ -1072,8 +1087,9 @@ int main(int argc, char **argv) {
     uint64_t last = start;
     field_begin();
     first_in_line(PRIO_WORK);
-    if (pthread_create(&cl, NULL, cleaner, NULL) != 0) goto out;
-    cleaning = 1;
+    if (!file && radio_small()) radio_direct(frame_direct);
+    else if (pthread_create(&cl, NULL, cleaner, NULL) != 0) goto out;
+    else cleaning = 1;
     rc = 0;
     while (!g_exit && (!secs || now_us() - start < (uint64_t)secs * 1000000u)) {
         struct timespec ts;
@@ -1111,10 +1127,8 @@ int main(int argc, char **argv) {
         if (g_status) flight_report(mhz, t, start);
     }
 out:
-    if (cleaning) {
-        pthread_mutex_lock(&C.mu); C.end = 1; pthread_cond_broadcast(&C.cv); pthread_mutex_unlock(&C.mu);
-        pthread_join(cl, NULL);
-    }
+    pthread_mutex_lock(&C.mu); C.end = 1; pthread_cond_broadcast(&C.cv); pthread_mutex_unlock(&C.mu);
+    if (cleaning) pthread_join(cl, NULL);
     if (scaling) {
         pthread_mutex_lock(&P.mu); P.quit = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
         pthread_join(th, NULL);
