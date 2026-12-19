@@ -38,7 +38,7 @@
                                          * how many have rows shown a refresh late. A median row waits about 0.8 ms longer than the latest. Seen blind at 0.75: nothing */
 #define PACE_AHEAD_SMALL 400.0          /* with the radio's small pieces (IQP_F_CP_OFFLOAD), whose late ones are fewer: 0.08 % of the fields, by
                                          * 0.11 ms at most; none at 750, 0.36 % at 300 (bench, strong signal, 2026-12-19) */
-#define PACE_LATE    150.0              /* closer than this, or further than that: set it again */
+#define PACE_LATE    600.0              /* closer by this than the aim, or further than that: set it again */
 #define PACE_FAR     6000.0
 #define PACE_NEAR    2500.0             /* instead of that when a new picture begins: then a blink costs least */
 #define PACE_MOVED   1000.0             /* it is a new one if it is this much elsewhere than the last was */
@@ -64,7 +64,8 @@
 #define PACE_HASTE   2.0
 #define PACE_FEW     12                 /* fields of the look before the panel is set, where the clock makes up for what it is off by */
 #define PACE_GAP     60.0               /* looks, 30 s */
-#define PACE_GAP0    90.0               /* us, measured with small pieces: a start */
+#define PACE_GAP0    280.0              /* us, measured: a start */
+#define PACE_GAP0_SMALL 90.0
 
 typedef struct {
     int h, v;                           /* the panel's timing */
@@ -96,7 +97,9 @@ static inline double pace_in(const pace_t *p) { return (pace_pal(p) ? 288 * 64.0
 static inline double pace_row(const pace_t *p) { return p->h / PACE_PIXELS; }
 static inline double pace_period(const pace_t *p) { return (double)p->h * p->v / PACE_PIXELS / (1 + p->clock * 1e-6); }
 
-static inline void pace_init(pace_t *p, double skew) { memset(p, 0, sizeof *p); p->h = PACE_H; p->v = PACE_V; p->rows = PACE_ROWS; p->skew = skew; p->gap = PACE_GAP0; p->aim = PACE_AHEAD; }
+/* small: the rows come with the radio's small pieces */
+static inline void pace_aim(pace_t *p, int small) { p->aim = small ? PACE_AHEAD_SMALL : PACE_AHEAD; p->gap = small ? PACE_GAP0_SMALL : PACE_GAP0; }
+static inline void pace_init(pace_t *p, double skew) { memset(p, 0, sizeof *p); p->h = PACE_H; p->v = PACE_V; p->rows = PACE_ROWS; p->skew = skew; pace_aim(p, 0); }
 static inline void pace_window(pace_t *p, int y0, int rows) { p->y0 = y0; p->rows = rows; }
 
 /* The panel's vertical sync was seen: single wake-ups come late, the rhythm does not change */
@@ -164,7 +167,7 @@ static inline void pace_follow(pace_t *p) {
 }
 /* Every refresh: where the clock is to be put now */
 static inline double pace_clock(pace_t *p) {
-    if (p->lock && p->set && p->field > 0) {
+    if (p->lock && p->set && !p->off && p->field > 0) {
         /* Looks come twice a second, and say what was. Where the margin is now is known from what the clock did: so the haste
          * ends when the aim is reached, not a look later on its other side. */
         const double fit = pace_fit(p), by = (p->clock - fit - p->learnt) * 1e-6 * pace_period(p);
@@ -215,7 +218,7 @@ static inline void pace_end(pace_t *p) {
     pace_follow(p);
     /* a camera that was switched off and on begins its fields at another moment; after a fade it does not */
     const int moved = !p->sets && p->looks < PACE_FIRST && fabs(p->ahead - p->before) > PACE_MOVED;
-    p->bad = p->ahead < PACE_LATE || p->ahead > (moved ? PACE_NEAR : PACE_FAR) ? p->bad + 1 : 0;
+    p->bad = p->ahead < p->aim - PACE_LATE || p->ahead > (moved ? PACE_NEAR : PACE_FAR) ? p->bad + 1 : 0;
     if (!p->bad) { p->looks++; return; }
     if (p->bad < PACE_LOOKS) return;
     if (p->looks > PACE_LONG) p->sets = 0;

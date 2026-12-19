@@ -76,14 +76,15 @@ static __attribute__((noinline)) void cp_stream(void)
     cp_stream_t *const m = (cp_stream_t *)(uintptr_t)CP_STREAM_ADDR;
     const uint32_t base = m->base, len = m->len, ptr = m->ptr, dc = m->dc;
     const uint32_t stride = (m->flags & CP_FLG_STRIDE4) ? 4u : 2u, step = 4u * stride, need = IQP_SMALL_N * step;
-    uint32_t off = m->off, k = 0u, lost = 0u, up = 0u, pos = 0u, fresh = 0u;
+    uint32_t off = m->off, k = 0u, lost = 0u, up = 0u, pos = 0u, fresh = 0u, at = off, have = 0u;
     for (;;) {
-        uint32_t have;
         for (;;) {
             if (m->stop) return;
             const uint32_t wr = REG32(ptr) - base;
             if (wr >= len) continue;
-            have = wr >= off ? wr - off : wr + len - off;
+            /* added up, not the distance in the ring: that starts again every 3 ms, and while no slot is free more can go by */
+            have += wr >= at ? wr - at : wr + len - at;
+            at = wr;
             /* a cache line more than needed: the one being written is not read */
             if (have >= need + 64u && k - m->freed < CP_STREAM_SLOTS) break;
         }
@@ -91,6 +92,7 @@ static __attribute__((noinline)) void cp_stream(void)
             const uint32_t skip = (have - len / 4u) / need;
             lost += skip * IQP_SMALL_N;
             off = (off + skip * need) % len;
+            have -= skip * need;
             continue;
         }
         const uint32_t t0 = REG32(DWT_CYCCNT), s = k % CP_STREAM_SLOTS;
@@ -123,6 +125,7 @@ static __attribute__((noinline)) void cp_stream(void)
         lost = 0u;
         up = cp_up(pk >> 4);
         off += need;
+        have -= need;
         if (off >= len) off -= len;
         const uint32_t took = REG32(DWT_CYCCNT) - t0;
         if (took > m->most) m->most = took;

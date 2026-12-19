@@ -1340,9 +1340,10 @@ COLD static void sm_stop(uint32_t base)
 /* The other tasks need the core now and then, or the radio restarts. A sleep lasts until the next tick, up to 1 ms, and what waits
  * meanwhile is late: so it lies in the vertical blanking, from when the last line drawn is out to before the first one of the
  * next field is in. `pos`: the writer's place in the stream */
-#define SM_LATE   1700u             /* samples: a piece's combining and sending, 0.11 ms */
-#define SM_WAKE   2300u             /* 0.15 ms */
-#define SM_BLANK  (20u * 976u)      /* from line 0 to the first one drawn */
+#define SM_FROM   2316u             /* samples after line 0: the last line drawn ended 1.5 lines (PAL; NTSC 2.5) before it, and its piece is out
+                                     * 3716 later (2016 until the piece is full, 1700 for combining and sending) */
+#define SM_UPTO   3900u             /* awake so long before the first line drawn: 0.15 ms to wake, 0.1 for the pieces that wait */
+#define SM_LOOK   300u              /* before a look: to wake */
 COLD static void sm_nap(uint32_t now, uint32_t pos)
 {
     const uint32_t cpt = g_pk_gw.cpt, since = now - g_pk_nap;
@@ -1352,7 +1353,12 @@ COLD static void sm_nap(uint32_t now, uint32_t pos)
         const int32_t len = (int32_t)(g_hb.len16 << 4);
         int32_t d = (int32_t)(pos - g_hb.at) % len;
         if (d < 0) d += len;
-        if (!left || (uint32_t)d < IQP_SMALL_N + SM_LATE || (uint32_t)d + left / (cpt / 15360u) + SM_WAKE > SM_BLANK - IQP_SMALL_N - SM_LATE) return;
+        /* PAL's fields are 20 ticks long: where a tick lies in one it stays. So the place for the sleep is longer there than a tick
+         * (23 lines of 983 samples), and there is always one in it; in NTSC's it moves, and fits in most fields */
+        const uint32_t first = len > 290000 ? 23u * 983u : 20u * 976u, sleep = left / (cpt / 15360u);
+        if (!left || (uint32_t)d < SM_FROM || (uint32_t)d + sleep + SM_UPTO > first) return;
+        /* and not past the look's time */
+        if (g_hb.armed && (int32_t)(g_hb.due + g_hb.room - now) < (int32_t)(left + SM_LOOK * (cpt / 15360u))) return;
     } else if (since < 17u * cpt) return;
     pk_nap();
 }
@@ -1421,7 +1427,8 @@ COLD static void run_iq_stream_small(void *dev, uint32_t a0, uint32_t a1, uint32
         const uint32_t k = g_sm_k, w0 = REG32(DWT_CYCCNT);
         while (m->made == k) {
             const uint32_t now = REG32(DWT_CYCCNT), wr = REG32(base + 0x5cu) - PK_RING_BASE;
-            if (now - w0 > 40u * g_pk_gw.cpt) { ok = 0; break; }
+            /* a slot still on its way: the goggles are held up, and CP waits for it like we do. Else it is CP that is gone */
+            if (now - w0 > (g_sm_pkt[k % CP_STREAM_SLOTS].w[15] ? 250u : 40u) * g_pk_gw.cpt) { ok = 0; break; }
             if (wr >= PK_RING_LEN) continue;
             if (now - g_pk_gw.t >= g_pk_gw.cpt / 8u) pk_gap_watch(wr, now);
             const uint32_t pos = g_hb.pos + pk_ahead(g_sm_end, wr) / step;
@@ -1439,6 +1446,7 @@ COLD static void run_iq_stream_small(void *dev, uint32_t a0, uint32_t a1, uint32
         uint8_t *const buf = (uint8_t *)(uintptr_t)(CP_OUT_ADDR + (k % CP_STREAM_SLOTS) * IQP_SMALL_BYTES);
         struct iqp_frame_hdr *const fh = (struct iqp_frame_hdr *)buf;
         uint32_t *const ant = (uint32_t *)(void *)(buf + sizeof(*fh));
+        /* the piece it lies in has it in front: up to two lines in the wrong place, once */
         if (!g_pk_gw.open && g_pk_gw.pend_ms) { gap += g_pk_gw.pend_ms * spms; st.pauses++; g_pk_gw.pend_ms = 0u; }
         const uint32_t lost = p->lost, looked = p->how == HB_KEEP && p->peak > g_pk_peak;
         /* an antenna only looked at does not pull the gain down */

@@ -445,7 +445,7 @@ static int take_frame(unsigned bytes) {
     pthread_mutex_lock(&R.mu);
     const int full = R.wr - R.rd >= RING;
     pthread_mutex_unlock(&R.mu);
-    void (*const take)(radio_frame_t *) = __atomic_load_n(&R.direct, __ATOMIC_ACQUIRE);
+    void (*const take)(radio_frame_t *) = R.small ? __atomic_load_n(&R.direct, __ATOMIC_ACQUIRE) : NULL;
     radio_frame_t *f = full || take ? &spare : &R.ring[R.wr % RING];
     f->body = f->u.bytes + sizeof f->u.h;
     if (R.small) {
@@ -683,7 +683,6 @@ static void *reader(void *arg) {
         /* never a picture's worth from CP: the goggles combine the antennas. What worked and broke off is another matter */
         if (R.small && !__atomic_load_n(&R.stop, __ATOMIC_ACQUIRE) && (R.refused || (tries && R.st.frames < 500))) {
             fprintf(stderr, "radio: its second core %s, whole frames from now on\n", R.refused ? "does not answer" : "sends nothing");
-            __atomic_store_n(&R.direct, NULL, __ATOMIC_RELEASE);
             plan(0);
             tries = 0;
         }
@@ -719,7 +718,12 @@ int radio_start(int antennas, uint32_t flags) {
     if (R.small && !R.sbuf[0]) {
         for (int i = 0; i < SMALL_URBS; i++) {
             void *m = mmap(NULL, IQP_SMALL_URB, PROT_READ | PROT_WRITE, MAP_SHARED, R.fd, 0);
-            if (m == MAP_FAILED) { fprintf(stderr, "radio: no memory for small pieces, whole frames instead\n"); plan(0); break; }
+            if (m == MAP_FAILED) { 
+                fprintf(stderr, "radio: no memory for small pieces, whole frames instead\n");
+                while (i--) { munmap(R.sbuf[i], IQP_SMALL_URB); R.sbuf[i] = NULL; }
+                plan(0);
+                break;
+            }
             R.sbuf[i] = m;
         }
         if (R.small) twins_find();

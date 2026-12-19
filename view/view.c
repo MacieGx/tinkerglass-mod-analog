@@ -816,8 +816,14 @@ static void frame_in(radio_frame_t *r) {
 }
 
 static void frame_direct(radio_frame_t *r) {
+    static uint32_t owed;
     if (__atomic_load_n(&C.end, __ATOMIC_RELAXED)) return;
-    if (r) { frame_in(r); return; }
+    pthread_mutex_lock(&C.mu);
+    const int full = C.wr - C.rd >= BLOCKS - 1;
+    pthread_mutex_unlock(&C.mu);
+    if (r && full) { owed += r->u.h.n + r->u.h.lost; return; }          /* the radio's thread never waits for the decoder: its transfers would
+                                                                         * run out, and the stream break */
+    if (r) { r->u.h.lost += owed; owed = 0; frame_in(r); return; }
     pthread_mutex_lock(&C.mu);
     if (!C.end) C.end = 2;
     pthread_cond_broadcast(&C.cv);
@@ -828,7 +834,7 @@ static void frame_direct(radio_frame_t *r) {
 static int aim_set(void) {
     const int small = !g_file && radio_small();
     pthread_mutex_lock(&G.mu);
-    G.p.aim = small ? PACE_AHEAD_SMALL : PACE_AHEAD;
+    pace_aim(&G.p, small);
     pthread_mutex_unlock(&G.mu);
     return small;
 }
