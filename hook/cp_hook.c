@@ -69,6 +69,58 @@ static __attribute__((noinline, minsize)) void cp_init_mpu_dwt(void)
     REG32(DWT_CTRL)      |= 1u;
 }
 
+static __attribute__((noinline)) void cp_stream(void)
+{
+    cp_stream_t *const m = (cp_stream_t *)(uintptr_t)CP_STREAM_ADDR;
+    const uint32_t base = m->base, len = m->len, ptr = m->ptr, dc = m->dc;
+    const uint32_t stride = (m->flags & CP_FLG_STRIDE4) ? 4u : 2u, step = 4u * stride, need = IQP_SMALL_N * step;
+    uint32_t off = m->off, k = 0u, lost = 0u, up = 0u;
+    for (;;) {
+        uint32_t have;
+        for (;;) {
+            if (m->stop) return;
+            const uint32_t wr = REG32(ptr) - base;
+            if (wr >= len) continue;
+            have = wr >= off ? wr - off : wr + len - off;
+            /* a cache line more than needed: the one being written is not read */
+            if (have >= need + 64u && k - m->freed < CP_STREAM_SLOTS) break;
+        }
+        if (have > len / 4u * 3u) {
+            const uint32_t skip = (have - len / 4u) / need;
+            lost += skip * IQP_SMALL_N;
+            off = (off + skip * need) % len;
+            continue;
+        }
+        const uint32_t t0 = REG32(DWT_CYCCNT), s = k % CP_STREAM_SLOTS;
+        uint8_t *const dst = (uint8_t *)(uintptr_t)(CP_OUT_ADDR + s * IQP_SMALL_BYTES + sizeof(struct iqp_frame_hdr) + IQP_IQ8_MRC4_PRELUDE);
+        uint32_t full = 0u, looked = 0u, full2 = 0u, looked2 = 0u, one = (len - off) / step;
+        if (one > IQP_SMALL_N) one = IQP_SMALL_N;
+        cp_mpu_r10_set(1);
+        g_mrc.how = CP_W_SMOOTH;
+        uint32_t pk = cp_mrc4_run(&g_mrc, (const uint32_t *)(uintptr_t)(base + off), one, stride, dc, up, FG_TOP >> 4, dst, &full, &looked);
+        if (one < IQP_SMALL_N) {
+            /* the ring's end lies in it; a few samples say too little for weights of their own */
+            if (IQP_SMALL_N - one < 512u) g_mrc.how = CP_W_KEEP;
+            const uint32_t pk2 = cp_mrc4_run(&g_mrc, (const uint32_t *)(uintptr_t)base, IQP_SMALL_N - one, stride, dc, up, FG_TOP >> 4,
+                                             dst + 2u * one, &full2, &looked2);
+            if (pk2 > pk) pk = pk2;
+        }
+        cp_mpu_r10_set(0);
+        cp_dcache_flush_all();
+        cp_piece_t *const p = &m->p[s];
+        p->peak = pk; p->full = full + full2; p->looked = looked + looked2; p->up = up; p->lost = lost;
+        for (int a = 0; a < 4; a++) p->ant_p[a] = (uint32_t)g_mrc.p[a];
+        lost = 0u;
+        up = cp_up(pk >> 4);
+        off += need;
+        if (off >= len) off -= len;
+        const uint32_t took = REG32(DWT_CYCCNT) - t0;
+        if (took > m->most) m->most = took;
+        __asm__ volatile("dsb sy" ::: "memory");
+        m->made = ++k;
+    }
+}
+
 __attribute__((section(".text.entry"), noreturn, used))
 void cp_hook_idle(void)
 {
@@ -101,6 +153,8 @@ void cp_hook_idle(void)
                 const uint32_t op = c->op;
                 if (op == CP_OP_RESET) {
                     cp_mrc4_reset(&g_mrc);
+                } else if (op == CP_OP_STREAM) {
+                    cp_stream();
                 } else if (op == CP_OP_MRC4_IQ8) {
                     const uint32_t *src = (const uint32_t *)(uintptr_t)c->src_addr;
                     uint8_t *dst        = (uint8_t *)(uintptr_t)c->dst_addr;

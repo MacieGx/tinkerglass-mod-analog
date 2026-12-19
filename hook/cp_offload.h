@@ -33,6 +33,7 @@
 /* CP opcodes */
 #define CP_OP_NOP            0u
 #define CP_OP_RESET          1u            /* reset MRC weights */
+#define CP_OP_STREAM         3u            /* piece after piece from the ring, until told to stop: cp_stream_t */
 #define CP_OP_MRC4_IQ8       2u            /* 4-antenna 8-bit I/Q MRC -> 8-bit I/Q */
 
 /* CP job flags */
@@ -65,6 +66,26 @@ typedef struct {
     volatile uint32_t dc;                  /* +0x5c: bias in quarters (2 at 10 MHz, 3 at 20 MHz) */
     volatile uint32_t active_hint;         /* +0x60: 1 while AP is streaming */
 } cp_ctrl_t;
+
+/* CP_OP_STREAM: CP reads the ring's write pointer itself and combines each piece as soon as it is in. The AP only sends them, and
+ * may sleep meanwhile: started by the AP, a piece of 0.13 ms that takes 0.10 to combine leaves no room for that. */
+#define CP_STREAM_ADDR       (CP_CTRL_ADDR + 0x100u)
+#define CP_STREAM_SLOTS      14u           /* of IQP_SMALL_BYTES, in CP_OUT */
+typedef struct {
+    volatile uint32_t peak, full, looked;  /* as cp_ctrl_t's out_* */
+    volatile uint32_t up;                  /* the samples are this many bits finer */
+    volatile uint32_t lost;                /* samples skipped before this piece: the ring was about to overrun */
+    volatile uint32_t ant_p[4];
+    volatile uint32_t rsv[3];
+} cp_piece_t;
+typedef struct {
+    volatile uint32_t stop, freed;         /* AP: end it; pieces the USB controller is done with */
+    volatile uint32_t base, len, off;      /* the ring, and where the first piece begins */
+    volatile uint32_t ptr;                 /* the register that holds the write pointer */
+    volatile uint32_t flags, dc;           /* as cp_ctrl_t's */
+    volatile uint32_t made, most, rsv[2];  /* CP: pieces ready; the longest one's cycles */
+    cp_piece_t p[CP_STREAM_SLOTS];
+} cp_stream_t;
 
 /* How many bits finer than the sum's top byte the output can be for samples up to `pk` (the last frame's peak): a weak
  * signal is a step or two of the antennas' 8 bits, and rounding the sum to whole steps would cost it 1 to 2 dB. A third

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,7 +29,9 @@ typedef struct { uint32_t magic, cmd, status, len; } rsp_t;
 #define URBS 128
 #define CHUNK 64u                       /* frames per request, 34 ms; the next one is sent ahead */
 #define APPLIED 8u                      /* frames after a gapless change's write by which its gain is in the samples (2 to 7 measured) */
-#define RING 128u                       /* frames the decoder may lag behind */
+#define SMALL_URBS 64                    /* of IQP_SMALL_URB: 67 ms */
+#define SMALL_CHUNK 256u                /* pieces per request, 34 ms */
+#define RING 256u                       /* frames the decoder may lag behind */
 
 static struct usbdevfs_urb g_out;
 static struct {
@@ -39,6 +42,10 @@ static struct {
     unsigned head;                      /* next URB to complete */
     unsigned off, len; int have;        /* the one being read is head - 1 */
     uint8_t *buf;
+    int small, urbs;                    /* IQP_F_SMALL; the transfers in use */
+    uint8_t *sbuf[SMALL_URBS];          /* theirs then: the kernel's own memory, so that a piece is seen before its transfer ends */
+    unsigned piece;                     /* the next one in the transfer `head` */
+    uint64_t beat;                      /* ns: when the last one came */
 
     pthread_t th; int running;
     int stop;                           /* atomic */
@@ -199,6 +206,7 @@ int radio_ready(void) {
 }
 
 static void release(void) {
+    for (int i = 0; i < SMALL_URBS; i++) if (R.sbuf[i]) { munmap(R.sbuf[i], IQP_SMALL_URB); R.sbuf[i] = NULL; }
     close(R.fd); R.fd = -1;             /* first: the kernel may still receive into buf */
     free(R.buf); free(R.ring);
     R.buf = NULL; R.ring = NULL;
@@ -249,8 +257,15 @@ static int submit(struct usbdevfs_urb *u, int ep, void *data, int len) {
     return ioctl(R.fd, USBDEVFS_SUBMITURB, u);
 }
 
+static uint8_t *in_buf(unsigned i) { return R.small ? R.sbuf[i] : R.buf + (size_t)i * RADIO_FRAME_MAX; }
+static volatile uint32_t *piece_mark(uint8_t *p) { return (volatile uint32_t *)(void *)(p + IQP_SMALL_BYTES - 4u); }
+
 static int submit_in(unsigned i) {
-    if (submit(&R.in[i], R.ep_in, R.buf + (size_t)i * RADIO_FRAME_MAX, (int)R.urb) < 0) return -1;
+    if (R.small) {
+        for (unsigned k = 0; k < IQP_SMALL_URB; k += IQP_SMALL_BYTES) *piece_mark(R.sbuf[i] + k) = 0;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    if (submit(&R.in[i], R.ep_in, in_buf(i), (int)R.urb) < 0) return -1;
     R.queued++;
     return 0;
 }
@@ -269,7 +284,7 @@ static struct usbdevfs_urb *reap(int ms) {
 }
 
 static void queue_stop(void) {
-    for (int i = 0; i < URBS; i++) ioctl(R.fd, USBDEVFS_DISCARDURB, &R.in[i]);
+    for (int i = 0; i < R.urbs; i++) ioctl(R.fd, USBDEVFS_DISCARDURB, &R.in[i]);
     if (R.out_busy) ioctl(R.fd, USBDEVFS_DISCARDURB, &g_out);
     while ((R.queued > 0 || R.out_busy) && reap(500)) { }
 }
@@ -287,19 +302,68 @@ static int read_exact(void *dst, unsigned n) {
     while (n) {
         if (R.have && R.off < R.len) {
             unsigned c = R.len - R.off < n ? R.len - R.off : n;
-            memcpy(o, R.buf + (size_t)((R.head + URBS - 1) % URBS) * RADIO_FRAME_MAX + R.off, c);
+            memcpy(o, in_buf((R.head + (unsigned)R.urbs - 1) % (unsigned)R.urbs) + R.off, c);
             o += c; n -= c; R.off += c;
             continue;
         }
-        if (R.have) { R.have = 0; if (submit_in((R.head + URBS - 1) % URBS) < 0) return -1; }
+        if (R.have) { R.have = 0; if (submit_in((R.head + (unsigned)R.urbs - 1) % (unsigned)R.urbs) < 0) return -1; }
         struct usbdevfs_urb *u = reap(1000);
         if (!u || u->status != 0) return -1;
         if (u == &g_out) continue;
         if (u != &R.in[R.head]) return -1;
         R.len = (unsigned)u->actual_length; R.off = 0; R.have = 1;
-        R.head = (R.head + 1) % URBS;
+        R.head = (R.head + 1) % (unsigned)R.urbs;
     }
     return 0;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+/* Out of memory that is not cached for us: 256 bytes asked for before the first is used (measured 2026-12-19: 183 MB/s; as
+ * memcpy does it 95, 64 bytes at a time 48) */
+static void copy_uncached(uint8_t *d, const uint8_t *s, unsigned n) {
+#ifdef __aarch64__
+    for (; n >= 256; n -= 256, s += 256, d += 256)
+        __asm__ volatile("ldp q0, q1, [%0]\n ldp q2, q3, [%0, #32]\n ldp q4, q5, [%0, #64]\n ldp q6, q7, [%0, #96]\n"
+            "ldp q16, q17, [%0, #128]\n ldp q18, q19, [%0, #160]\n ldp q20, q21, [%0, #192]\n ldp q22, q23, [%0, #224]\n"
+            "stp q0, q1, [%1]\n stp q2, q3, [%1, #32]\n stp q4, q5, [%1, #64]\n stp q6, q7, [%1, #96]\n"
+            "stp q16, q17, [%1, #128]\n stp q18, q19, [%1, #160]\n stp q20, q21, [%1, #192]\n stp q22, q23, [%1, #224]\n"
+            :: "r"(s), "r"(d) : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
+#endif
+    memcpy(d, s, n);
+}
+
+/* The next piece, as soon as its last word is in memory; its transfer goes on. The thread sleeps until just before it is due.
+ * `beat` keeps the radio's rhythm: a late wake-up does not move the next one. */
+#define PIECE_NS (IQP_SMALL_N * 1000000000ull / RADIO_RATE)
+static int take_piece(uint8_t *to) {
+    if (R.have) { R.have = 0; if (submit_in((R.head + (unsigned)R.urbs - 1) % (unsigned)R.urbs) < 0) return -1; }
+    uint8_t *const p = R.sbuf[R.head] + R.piece * IQP_SMALL_BYTES;
+    const uint64_t t0 = now_ns(), due = R.beat + PIECE_NS;
+    int looked = 0;
+    for (uint64_t t = t0; !*piece_mark(p); t = now_ns()) {
+        if (t - t0 > 1000000000ull) return -1;
+        const int far = due > t + 15000u;
+        const uint64_t w = far ? due - 5000u : t - t0 > 3000000u ? t + 200000u : t + 15000u;
+        looked |= !far;
+        const struct timespec ts = { (time_t)(w / 1000000000u), (long)(w % 1000000000u) };
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    }
+    const uint64_t t = now_ns();
+    R.beat = looked || t < due || t > due + 2000000u ? t : due - 1000u;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    copy_uncached(to, p, IQP_SMALL_BYTES);
+    if (++R.piece < IQP_SMALL_URB / IQP_SMALL_BYTES) return 0;
+    R.piece = 0;
+    struct usbdevfs_urb *u;
+    do u = reap(1000); while (u == &g_out);
+    if (u != &R.in[R.head] || u->status != 0 || u->actual_length != (int)IQP_SMALL_URB) return -1;
+    const unsigned i = R.head;
+    R.head = (R.head + 1) % (unsigned)R.urbs;
+    return submit_in(i);
 }
 
 static int take_frame(unsigned bytes) {
@@ -308,7 +372,7 @@ static int take_frame(unsigned bytes) {
     const int full = R.wr - R.rd >= RING;
     pthread_mutex_unlock(&R.mu);
     radio_frame_t *f = full ? &spare : &R.ring[R.wr % RING];
-    if (read_exact(f->u.bytes, bytes) < 0) return -1;
+    if ((R.small ? take_piece(f->u.bytes) : read_exact(f->u.bytes, bytes)) < 0) return -1;
     if (f->u.h.magic != IQP_MAGIC || f->u.h.n + sizeof f->u.h > bytes) return -1;
     if (R.epoch_wait && --R.epoch_wait == 0) { R.epoch++; R.gain_in = R.gain_now; }
     f->led = (R.first.a[3] & IQP_F_FAST_GAIN) && f->u.h.shift >= IQP_GAIN_LEAST;
@@ -337,7 +401,7 @@ static int chunk(const req_t *q, const req_t *next) {
     struct iqp_stats st;
     if (read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) return -1;
     const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
-    const unsigned bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE :
+    const unsigned bytes = R.small ? IQP_SMALL_BYTES : (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE :
                             f == IQP_FMT_IQ8_MRC4 ? n * 2u + IQP_IQ8_MRC4_PRELUDE : n) + (unsigned)sizeof(struct iqp_frame_hdr);
     /* the hook counts from the ring's start: one begun anew in the middle is another run to both */
     if ((q->a[3] & IQP_F_CONTINUE) && !IQP_STATUS_RESUMED(r.status)) { R.pos = 0; R.run++; }
@@ -475,11 +539,17 @@ void radio_gain_again(int db) {
 }
 
 static int stream(void) {
+    if (R.small) for (int i = 0; i < SMALL_URBS; i++) if (!R.sbuf[i]) {
+        void *m = mmap(NULL, IQP_SMALL_URB, PROT_READ | PROT_WRITE, MAP_SHARED, R.fd, 0);
+        if (m == MAP_FAILED) { fprintf(stderr, "radio: no memory for its transfers\n"); return -1; }
+        R.sbuf[i] = m;
+    }
+    R.piece = 0; R.beat = 0;
     R.head = R.off = R.len = 0; R.pos = 0; R.run++; R.have = R.queued = R.out_busy = 0;
-    for (unsigned i = 0; i < URBS; i++) if (submit_in(i) < 0) return -1;
+    for (unsigned i = 0; i < (unsigned)R.urbs; i++) if (submit_in(i) < 0) return -1;
     req_t q = R.first, more = R.first, last = R.first;
     more.a[3] |= IQP_F_CONTINUE;
-    last.a[0] = 1; last.a[3] = (last.a[3] | IQP_F_CONTINUE) & ~IQP_F_KEEP;
+    last.a[0] = R.small ? IQP_SMALL_URB / IQP_SMALL_BYTES : 1; last.a[3] = (last.a[3] | IQP_F_CONTINUE) & ~IQP_F_KEEP;
     if (ask(&q) < 0) return -1;
     while (!__atomic_load_n(&R.stop, __ATOMIC_ACQUIRE)) {
         const int want = __atomic_load_n(&R.gain_want, __ATOMIC_RELAXED);
@@ -491,7 +561,7 @@ static int stream(void) {
             continue;
         }
         if (chunk(&q, NULL) < 0 || gain_set_gapless(want) < 0 || ask(&more) < 0) return -1;
-        R.epoch_wait = APPLIED;
+        R.epoch_wait = R.small ? 4 * APPLIED : APPLIED;
         R.gain_now = want;
         if (again) __atomic_store_n(&g_again, 0, __ATOMIC_RELEASE);
         pthread_mutex_lock(&R.mu);
@@ -538,9 +608,10 @@ int radio_start(int antennas, uint32_t flags) {
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
     /* one packet more than a frame: the zero-length packet the radio ends every frame with then completes the frame's own
      * transfer, not an empty one of its own (measured: half of all reaps were empty) */
-    R.urb = four ? RADIO_FRAME_MAX : (raw || cp ? RADIO_FRAME_2 : RADIO_FRAME) + 1024u;
-    R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { CHUNK, (uint32_t)antennas,
-        four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : cp ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
+    R.small = cp && (flags & IQP_F_SMALL); R.urbs = R.small ? SMALL_URBS : URBS;
+    R.urb = R.small ? IQP_SMALL_URB : four ? RADIO_FRAME_MAX : (raw || cp ? RADIO_FRAME_2 : RADIO_FRAME) + 1024u;
+    R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { R.small ? SMALL_CHUNK : CHUNK, (uint32_t)antennas,
+        R.small ? IQP_SMALL_N : four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : cp ? (RADIO_FRAME_2 - hdr - IQP_IQ8_MRC4_PRELUDE) / 2u :
         raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u : RADIO_FRAME - hdr, flags | IQP_F_KEEP } };
     __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.carry = 0;
     R.gain_in = R.gain_now;

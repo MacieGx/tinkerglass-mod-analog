@@ -14,6 +14,14 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* An experiment: only the small pieces (IQP_F_SMALL). The other streams' code does not fit beside them */
+#define HOOK_SMALL 1
+#if HOOK_SMALL
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#endif
+
 #include "../view/iq_pack.h"
 #include "../view/antenna.h"
 #include "../view/fastgain.h"
@@ -1457,6 +1465,168 @@ COLD static void pk_lat(uint32_t e)
 #define PK_LATE  5u              /* a frame may be this part of a ms late for the sake of the other tasks */
 #define PK_SPINS 4u             /* short waits for one frame, then a tick: the writer may have stopped */
 
+#if HOOK_SMALL
+/* ---- small pieces (IQP_F_SMALL): CP makes them by itself (cp_offload.h), here they get their header and go out ----
+ * DEV_CONTROL's BULK_IN hands the controller our buffer as it is: no copy (13 us a call instead of 42 to 105, measured
+ * 2026-12-19) and no closing packet. The firmware's own code uses it so. */
+#define DEV_CONTROL  ((int (*)(void *, uint32_t, void *))0x0000e349u)
+#define PKT_INIT     ((void *(*)(void *, void *, uint32_t))0x00021b5du)
+#define USB_BULK_IN  0x1061000cu
+struct pkt_raw { volatile uint32_t w[16]; };    /* the firmware's packet: w[5] bytes to send, w[12] called when it is sent; w[15] ours: on its way */
+static struct pkt_raw g_sm_pkt[CP_STREAM_SLOTS];
+static uint32_t g_sm_on, g_sm_k, g_sm_end, g_sm_seq, g_sm_len16, g_sm_at;
+
+static void sm_sent(void *raw)
+{
+    ((struct pkt_raw *)raw)->w[15] = 0u;
+    ((cp_stream_t *)(uintptr_t)CP_STREAM_ADDR)->freed++;
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+COLD static void sm_stop(uint32_t base)
+{
+    cp_ctrl_t *const cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+    if (g_sm_on) {
+        ((cp_stream_t *)(uintptr_t)CP_STREAM_ADDR)->stop = 1u;
+        for (uint32_t i = 0; i < 50u && cp->done_seq != cp->req_seq; i++) VTASK_DELAY(1);
+        for (uint32_t i = 0; i < CP_STREAM_SLOTS; i++) for (uint32_t k = 0; g_sm_pkt[i].w[15] && k < 100u; k++) VTASK_DELAY(1);
+    }
+    g_sm_on = 0u;
+    cp->active_hint = 0u;
+    pk_ring_stop(base);
+}
+
+/* The other tasks need the core now and then, or the radio restarts. A sleep lasts until the next tick, up to 1 ms, and what waits
+ * meanwhile is late: so it lies in the vertical blanking, from when the last line drawn is out to before the first one of the
+ * next field is in. `pos`: the writer's place in the stream */
+#define SM_LATE   1700u             /* samples: a piece's combining and sending, 0.11 ms */
+#define SM_WAKE   2300u             /* 0.15 ms */
+#define SM_BLANK  (20u * 976u)      /* from line 0 to the first one drawn */
+COLD static void sm_nap(uint32_t now, uint32_t pos)
+{
+    const uint32_t cpt = g_pk_gw.cpt, since = now - g_pk_nap;
+    if (since < 12u * cpt) return;
+    const uint32_t left = pk_tick_left(now, cpt);
+    if (g_sm_len16 != HB_NONE && g_sm_len16 != HB_HOME && g_sm_len16 != HB_FREE && since < 100u * cpt) {
+        const int32_t len = (int32_t)(g_sm_len16 << 4);
+        int32_t d = (int32_t)(pos - g_sm_at) % len;
+        if (d < 0) d += len;
+        if (!left || (uint32_t)d < IQP_SMALL_N + SM_LATE || (uint32_t)d + left / (cpt / 15360u) + SM_WAKE > SM_BLANK - IQP_SMALL_N - SM_LATE) return;
+    } else if (since < 17u * cpt) return;
+    pk_nap();
+}
+
+COLD static void run_iq_stream_small(void *dev, uint32_t a0, uint32_t a1, uint32_t flags)
+{
+    const uint32_t base = get_live_dump_base(), frames = a0 & 0xffffu;
+    const uint32_t stride = ((flags >> 12) & 15u) == 4u ? 4u : 2u, step = 4u * stride;
+    cp_ctrl_t *const cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+    cp_stream_t *const m = (cp_stream_t *)(uintptr_t)CP_STREAM_ADDR;
+    const uint32_t resumed = ((flags & IQP_F_CONTINUE) && g_sm_on && g_pk_stride == stride && pk_ring_is_ours(base)) ? 1u : 0u;
+    struct iqp_stats st;
+    pk_stats_init(&st);
+    pk_cycle_counter_start();
+    if (g_pk_gw.cpt == 0u) {
+        uint32_t c = 0u;
+        for (int i = 0; i < 4; i++) c += pk_cycles_per_tick();
+        g_pk_gw.cpt = c / 4u;
+    }
+    g_cp_cpt = g_pk_gw.cpt;
+    int ok = 1;
+    if (!resumed) {
+        const uint32_t bw = (flags >> 8) & 15u;
+        sm_stop(base);
+        if (bw == 4u || bw == 5u || g_pk_sub == 0u) g_pk_sub = (bw == 5u) ? 2u * PK_SUBFRAME : PK_SUBFRAME;
+        g_pk_gw.c4k = g_pk_gw.cpt / (g_pk_sub / 4096u);
+        g_pk_len = pk_ring_len(flags);
+        g_pk_stride = stride;
+        g_pk_ant.on = 0u;
+        pk_cal_align();
+        ok = cp_is_ready() && cp_run_job(CP_OP_RESET, 0u, 0u, 0u, 0u, 0u, 1u);
+        if (ok) {
+            pk_start(base, 0x0fu, flags);
+            pk_nap();
+            for (uint32_t i = 0; i < CP_STREAM_SLOTS; i++) g_sm_pkt[i].w[15] = 0u;
+            const uint32_t wr = REG32(base + 0x5cu) - PK_RING_BASE;
+            m->stop = 0u; m->freed = 0u; m->made = 0u; m->most = 0u;
+            m->base = PK_RING_BASE; m->len = PK_RING_LEN; m->ptr = base + 0x5cu;
+            m->off = g_sm_end = wr < PK_RING_LEN ? wr & ~1023u : 0u;
+            m->flags = stride == 4u ? CP_FLG_STRIDE4 : 0u; m->dc = stride == 4u ? 3u : 2u;
+            ok = cp_start_job(CP_OP_STREAM, 0u, 0u, 0u, 0u, 0u, 1u) != 0u;
+            g_pk_armed = g_sm_on = 1u;
+        }
+        g_sm_k = 0u;
+        g_pk_gw.valid = g_pk_gw.pend_ms = g_pk_gw.open = 0u;
+        g_hb.pos = 0u;
+        g_sm_len16 = HB_NONE;
+        g_hb.stale = 2u;
+    } else if (flags & IQP_F_HOLD) {
+        search_hold(0u);
+    }
+    if (g_hb.stale) g_hb.stale--;
+    else { g_sm_len16 = a0 >> 16; g_sm_at = hb_at(a1, g_hb.pos); }
+    const uint32_t spms = g_pk_sub / step, t0 = XTASK_GET_TICK();
+    g_lat_base = base; g_lat[0] = g_lat[3] = 0u; g_lat[2] = ~0u;
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED, ok ? IQP_STATUS(IQP_SMALL_N, IQP_FMT_IQ8_MRC4, resumed) : 0u,
+                            frames * IQP_SMALL_BYTES + (uint32_t)sizeof(st) };
+    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0 || !ok) { sm_stop(base); return; }
+    const uint32_t fast = flags & IQP_F_FAST_GAIN;
+    if (fast) { if (!resumed) g_fg.on = g_fg.failed = 0u; fg_look(); }
+    uint32_t gap = 0u, cyc = 0u;
+    while (st.frames < frames) {
+        const uint32_t k = g_sm_k, w0 = REG32(DWT_CYCCNT);
+        while (m->made == k) {
+            const uint32_t now = REG32(DWT_CYCCNT), wr = REG32(base + 0x5cu) - PK_RING_BASE;
+            if (now - w0 > 40u * g_pk_gw.cpt) { ok = 0; break; }
+            if (wr >= PK_RING_LEN) continue;
+            if (now - g_pk_gw.t >= g_pk_gw.cpt / 8u) pk_gap_watch(wr, now);
+            sm_nap(now, g_hb.pos + pk_ahead(g_sm_end, wr) / step);
+        }
+        struct pkt_raw *const d = &g_sm_pkt[k % CP_STREAM_SLOTS];
+        if (!ok || d->w[15]) { ok = 0; break; }
+        const uint32_t c0 = REG32(DWT_CYCCNT), back = m->made - k;
+        if (back * IQP_SMALL_N * step > st.max_backlog) st.max_backlog = back * IQP_SMALL_N * step;
+        const cp_piece_t *const p = &m->p[k % CP_STREAM_SLOTS];
+        uint8_t *const buf = (uint8_t *)(uintptr_t)(CP_OUT_ADDR + (k % CP_STREAM_SLOTS) * IQP_SMALL_BYTES);
+        struct iqp_frame_hdr *const fh = (struct iqp_frame_hdr *)buf;
+        uint32_t *const ant = (uint32_t *)(void *)(buf + sizeof(*fh));
+        if (!g_pk_gw.open && g_pk_gw.pend_ms) { gap += g_pk_gw.pend_ms * spms; st.pauses++; g_pk_gw.pend_ms = 0u; }
+        const uint32_t lost = p->lost, peak = p->peak;
+        g_sm_end = (g_sm_end + (lost + IQP_SMALL_N) * step) % PK_RING_LEN;
+        if (g_fg.left > 0) g_fg.left -= (int32_t)(lost * step);
+        g_pk_full = p->full; g_pk_looked = p->looked; g_pk_peak = peak;
+        fh->magic = IQP_MAGIC;
+        fh->seq   = g_pk_seq++;
+        fh->fmt   = (uint8_t)(IQP_FMT_IQ8_MRC4 | (gap ? IQP_FMT_PAUSE : 0u));
+        fh->shift = (uint8_t)(fast ? fg_frame(base, g_sm_end, stride, peak, IQP_SMALL_N) : 0u);
+        fh->n     = (uint16_t)IQP_SMALL_N;
+        fh->peak  = (uint16_t)(peak > 0xffffu ? 0xffffu : peak);
+        fh->lost  = lost + gap;
+        for (int a = 0; a < 4; a++) ant[a] = IQP_IQ8_MRC4_POWER(p->ant_p[a]);
+        ant[0] |= p->up << 24;
+        ant[1] |= hb_word1(&g_hb.h, 0, 0, 0);
+        ant[2] |= hb_word2(0);
+        *(volatile uint32_t *)(void *)(buf + IQP_SMALL_BYTES - 4u) = 0x5a010000u | (g_sm_seq++ & 0xffffu);
+        void *const pkt = PKT_INIT((void *)d, (void *)buf, IQP_SMALL_BYTES);
+        d->w[5] = IQP_SMALL_BYTES; d->w[12] = (uint32_t)(uintptr_t)&sm_sent; d->w[15] = 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (DEV_CONTROL(dev, USB_BULK_IN, pkt) != 0) { d->w[15] = 0u; ok = 0; break; }
+        pk_lat(g_sm_end);
+        cyc += REG32(DWT_CYCCNT) - c0;
+        g_hb.pos += lost + gap + IQP_SMALL_N;
+        st.lost += lost; st.paused += gap; st.samples += IQP_SMALL_N; st.frames++;
+        gap = 0u;
+        g_sm_k = k + 1u;
+    }
+    if (gap) { g_pk_gw.pend_ms = gap / spms; st.pauses--; }
+    if (!ok || !(flags & IQP_F_KEEP)) sm_stop(base);
+    st.ticks = XTASK_GET_TICK() - t0;
+    st.pack_cycles_lo = cyc;
+    for (int i = 0; i < 4; i++) st.lat[i] = g_lat[i];
+    st.cycles_per_tick = g_pk_gw.cpt;
+    if (ok) usb_send_all(dev, (const uint8_t *)&st, sizeof(st));
+}
+#else
 COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint32_t n,
                                       uint32_t flags)
 {
@@ -1790,6 +1960,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t a0, uint32_t a1, uint3
     }
 }
 
+#endif
+
 COLD static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
 {
     uint32_t sent = 0;
@@ -2061,7 +2233,11 @@ COLD static void odji_sdr_task(void *arg)
         }
 #else
         case CMD_IQ_STREAM_PACKED: {
+#if HOOK_SMALL
+            run_iq_stream_small(opened, req->a0, req->a1, req->a3);
+#else
             run_iq_stream_packed(opened, req->a0, req->a1, req->a2, req->a3);
+#endif
             break;
         }
 #endif

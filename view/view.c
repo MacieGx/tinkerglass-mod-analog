@@ -444,7 +444,7 @@ static FILE *g_file;                    /* a recording instead of the radio */
 static unsigned g_pairs[2];             /* two-antenna frames with one antenna, with two */
 static double g_antp[4];                /* all four combined: each antenna's power, summed over frames */
 static float g_antnow[4];               /* the same, smoothed (70 ms), for the HUD; atomic */
-#define BLOCKS 128u
+#define BLOCKS 256u
 #define PIECE 2048u                     /* samples: the scaler gets new lines this often, 2 at a time */
 typedef struct {
     uint64_t t_us; double ideal; uint32_t lost, epoch, pos, run; int n, ant, gain, led;
@@ -641,7 +641,7 @@ static void clean(const radio_frame_t *r) {
         if (lp_on) iqlp_kept(&lp, b->n);
         float now[4];
         for (int a = 0; a < 4; a++) now[a] = (float)IQP_IQ8_MRC4_POWER(p[a]);
-        four_heard(now, 128);
+        four_heard(now, b->n > (int)IQP_SMALL_N ? 128 : 520);
         const hb_report_t hb = hb_report(p[1], p[2]);
         headband_heard(r->run, &hb, signal_db(r->u.h.peak, r->gain));
     } else memcpy(g_raw, src, (size_t)b->n);
@@ -1042,7 +1042,7 @@ int main(int argc, char **argv) {
     if (!fixed_flags) {
         flags = (set.wide ? RADIO_FLAGS_20 : RADIO_FLAGS)
               | (set.combine == 2 ? IQP_F_FOUR : set.combine ? IQP_F_COMBINE : 0u)
-              | (set.combine == 2 && set.cp_offload ? IQP_F_CP_OFFLOAD : 0u)
+              | (set.combine == 2 && set.cp_offload ? IQP_F_CP_OFFLOAD | IQP_F_SMALL : 0u)
               | (fast ? IQP_F_FAST_GAIN : 0u);
     }
     __atomic_store_n(&g_mrc4_dc, (flags & IQP_F_BW(15)) == IQP_F_BW(5) ? 3 : 2, __ATOMIC_RELAXED);
