@@ -1107,8 +1107,12 @@ int main(int argc, char **argv) {
     uint64_t last = start;
     field_begin();
     first_in_line(PRIO_WORK);
-    if (aim_set()) radio_direct(frame_direct);
-    else if (pthread_create(&cl, NULL, cleaner, NULL) != 0) goto out;
+    if (aim_set()) {
+        radio_direct(frame_direct);
+        radio_stats_t st;
+        radio_stats(&st);
+        if (st.failed) frame_direct(NULL);      /* the radio's thread may have ended before there was anyone to tell */
+    } else if (pthread_create(&cl, NULL, cleaner, NULL) != 0) goto out;
     else cleaning = 1;
     rc = 0;
     while (!g_exit && (!secs || now_us() - start < (uint64_t)secs * 1000000u)) {
